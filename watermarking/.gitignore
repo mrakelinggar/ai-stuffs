@@ -1,0 +1,4 @@
+samples_raw/
+data/
+checkpoints/
+.venv/

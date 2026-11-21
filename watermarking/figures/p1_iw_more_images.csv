@@ -1,0 +1,11 @@
+image,method,no_edit,jpeg90,jpeg75,jpeg50
+coffee,dwtDct,0.75,0.84,0.69,0.69
+coffee,dwtDctSvd,1.00,1.00,1.00,0.97
+astronaut,dwtDct,1.00,0.66,0.66,0.62
+astronaut,dwtDctSvd,1.00,1.00,1.00,0.88
+chelsea,dwtDct,0.88,0.69,0.69,0.62
+chelsea,dwtDctSvd,1.00,1.00,0.97,0.94
+rocket,dwtDct,1.00,0.66,0.62,0.66
+rocket,dwtDctSvd,1.00,1.00,0.94,0.72
+immunohistochemistry,dwtDct,1.00,0.72,0.62,0.66
+immunohistochemistry,dwtDctSvd,1.00,1.00,1.00,0.94
