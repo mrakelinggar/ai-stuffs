@@ -31,7 +31,7 @@ def test_edits_keep_size_and_are_deterministic():
 
 
 def test_lsb_dies_after_jpeg():
-    """Sanity check for the whole harness: LSB must fall to about a coin flip after JPEG."""
+    """Sanity check for the whole harness: LSB must fall to about random-guessing level after JPEG."""
     lsb = LSB()
     marked = lsb.embed(COFFEE, MESSAGE_BITS)
     acc = (lsb.extract(EDITS["JPEG 90"](marked)) == MESSAGE_BITS).mean()

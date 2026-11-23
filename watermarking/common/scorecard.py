@@ -10,7 +10,7 @@ from common.message import MESSAGE_BITS
 
 
 def bit_accuracy(found: np.ndarray, expected: np.ndarray = MESSAGE_BITS) -> float:
-    """Share of bits that came back right. 1.0 = perfect, about 0.5 = coin flip (message lost)."""
+    """Share of bits that came back right. 1.0 = perfect, about 0.5 = no better than random guessing (message lost)."""
     return float((np.asarray(found) == expected).mean())
 
 

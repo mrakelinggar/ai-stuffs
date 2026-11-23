@@ -3,15 +3,18 @@ from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.patches
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy.fft import idctn
+from scipy.stats import binom
 from skimage import data
 
 from common.attacks import EDITS
 from common.message import MESSAGE
 from common.scorecard import save_csv, score
+from part1_classic import charts
 from part1_classic.adapters import InvisibleWatermark, TrustMarkMethod
 from part1_classic.dct import MIDDLE, DCTSpreadSpectrum
 from part1_classic.lsb import LSB
@@ -29,6 +32,11 @@ plt.rcParams.update({
 })
 
 COFFEE = data.coffee()          # CC0 photo bundled with scikit-image, 400 x 600 pixels
+
+# Guessing 32 bits at random gets between 11 and 21 right 95% of the time (binomial, n=32, p=0.5).
+GUESS_LO, GUESS_HI = 11, 21
+assert abs(binom.cdf(GUESS_HI, 32, 0.5) - binom.cdf(GUESS_LO - 1, 32, 0.5) - 0.95) < 0.001
+RANDOM_GUESS_RANGE = (100 * GUESS_LO / 32, 100 * GUESS_HI / 32)
 
 
 def save(fig, name):
@@ -51,46 +59,34 @@ def show_images(images, titles, name, cols=None, size=4.0):
     save(fig, name)
 
 
-def survival_chart(results, name, title):
-    """Bars: share of the 32 bits that came back after each edit. One series per method."""
-    edits = list(EDITS)
-    x = np.arange(len(edits))
-    fig, ax = plt.subplots(figsize=(9, 3.6))
-    n = len(results)
-    width = 0.7 / n
-    for i, (label, r) in enumerate(results.items()):
-        values = [100 * r["accuracy"][e] for e in edits]
-        bars = ax.bar(x + (i - (n - 1) / 2) * width, values, width * 0.92,
-                      color=[BLUE, ORANGE][i], label=label, zorder=3)
-        if n == 1:
-            ax.bar_label(bars, fmt="%.0f%%", fontsize=9, color=INK2, padding=2)
-        else:   # grouped bars: only label the ones too short to see
-            for bar, v in zip(bars, values):
-                if v < 5:
-                    ax.text(bar.get_x() + bar.get_width() / 2, 2, f"{v:.0f}%", ha="center",
-                            va="bottom", fontsize=9, color=INK2)
-    ax.axhline(50, color=INK2, lw=1, ls="--", zorder=2)
-    ax.text(len(edits) - 0.5, 50, "  coin flip\n  = message lost", ha="left", va="center",
-            fontsize=9, color=INK2, clip_on=False)
-    ax.set_xticks(x, edits, rotation=20, ha="right")
-    ax.set_ylim(0, 110)
-    ax.set_yticks([0, 25, 50, 75, 100], ["0%", "25%", "50%", "75%", "100%"])
-    ax.set_ylabel("bits that came back right")
-    ax.grid(axis="y", color=GRID, lw=0.8, zorder=0)
-    ax.set_title(title, loc="left", fontsize=12, color=INK)
-    if n > 1:
-        ax.legend(frameon=False, loc="lower left", fontsize=9)
-    save(fig, name)
-
-
 # ---------- figures that don't need scores ----------
 
 def fig_bitplanes():
-    gray = np.round(COFFEE.mean(axis=2)).astype(np.uint8)
-    planes = [((gray >> b) & 1) * 255 for b in range(7, -1, -1)]
-    titles = ["1st digit (most important)", "2nd digit", "3rd digit", "4th digit",
-              "5th digit", "6th digit", "7th digit", "8th digit (least important)"]
+    """One panel per binary digit of the RED value (the channel LSB writes to): white = 1, black = 0."""
+    red = COFFEE[..., 0]
+    planes = [((red >> b) & 1) * 255 for b in range(7, -1, -1)]
+    worth = [128, 64, 32, 16, 8, 4, 2, 1]
+    titles = [f"{i + 1}{'st' if i == 0 else 'nd' if i == 1 else 'rd' if i == 2 else 'th'} digit (worth {w})"
+              for i, w in enumerate(worth)]
+    titles[0] += "\nmost important"; titles[-1] += "\nleast important"
     show_images(planes, titles, "p1_lsb_bitplanes.png", cols=4, size=3.2)
+
+
+def fig_message_bits():
+    """CAFE -> character codes -> 8 binary digits each = 32 bits."""
+    fig, ax = plt.subplots(figsize=(9, 2.6))
+    ax.axis("off"); ax.set_xlim(0, 4); ax.set_ylim(0, 3)
+    for i, ch in enumerate(MESSAGE):
+        code = ord(ch)
+        x = i + 0.5
+        ax.text(x, 2.5, ch, ha="center", va="center", fontsize=22, weight="bold", color=INK)
+        ax.text(x, 1.6, f"code {code}", ha="center", va="center", fontsize=11, color=INK2)
+        ax.text(x, 0.7, format(code, "08b"), ha="center", va="center", fontsize=15,
+                family="monospace", color=BLUE)
+        ax.annotate("", (x, 1.95), (x, 2.2), arrowprops=dict(arrowstyle="->", color=INK2))
+        ax.annotate("", (x, 1.05), (x, 1.3), arrowprops=dict(arrowstyle="->", color=INK2))
+    ax.set_title("4 letters × 8 binary digits = 32 bits", fontsize=12, color=INK)
+    save(fig, "p1_message_bits.png")
 
 
 def fig_dct_patterns():
@@ -100,7 +96,7 @@ def fig_dct_patterns():
             c = np.zeros((8, 8)); c[u, v] = 1
             axes[u, v].imshow(idctn(c, norm="ortho"), cmap="gray")
             axes[u, v].axis("off")
-    fig.suptitle("The 64 stripe patterns of an 8×8 block\n(broad at top-left, fine at bottom-right)", fontsize=11)
+    fig.suptitle("The 64 DCT frequency patterns of an 8×8 block\n(low at top-left, high at bottom-right)", fontsize=11)
     fig.tight_layout()
     save(fig, "p1_dct_64_patterns.png")
 
@@ -111,15 +107,19 @@ def fig_dct_which_stripes():
         for v in range(8):
             grid[u, v] = 0 if u + v < 3 else (1 if 3 <= u + v <= 6 else 2)
     colors = np.array([[0.91, 0.91, 0.89], [0.16, 0.47, 0.84], [0.70, 0.70, 0.68]])
-    fig, ax = plt.subplots(figsize=(4.6, 4.6))
+    fig, ax = plt.subplots(figsize=(4.6, 5.3))
     ax.imshow(colors[grid.astype(int)])
     for k in np.arange(-0.5, 8, 1):
         ax.axhline(k, color="white", lw=1.5); ax.axvline(k, color="white", lw=1.5)
     ax.set_xticks([]); ax.set_yticks([])
-    ax.text(0.9, 0.9, "broad\n(the picture)", ha="center", va="center", fontsize=8, color=INK)
-    ax.text(3.5, 3.0, "middle:\nwe hide here", ha="center", va="center", fontsize=10, color="white", weight="bold")
-    ax.text(6.3, 6.3, "fine\n(JPEG drops)", ha="center", va="center", fontsize=8, color=INK)
-    ax.set_title(f"Which of the 64 patterns we use ({len(MIDDLE)} of them)", fontsize=11)
+    for s in ax.spines.values():
+        s.set_visible(False)
+    handles = [matplotlib.patches.Patch(color=colors[0], label="Low frequencies: what the picture looks like"),
+               matplotlib.patches.Patch(color=colors[1], label=f"Middle frequencies: we hide here ({len(MIDDLE)} patterns)"),
+               matplotlib.patches.Patch(color=colors[2], label="High frequencies: fine detail JPEG mostly drops")]
+    ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(0, -0.02), frameon=False, fontsize=9,
+              handlelength=1.2, handleheight=1.2)
+    ax.set_title("Which of the 64 DCT patterns we use", fontsize=11)
     save(fig, "p1_dct_which_stripes.png")
 
 
@@ -134,7 +134,7 @@ def fig_tradeoff():
     pts = np.array([[0.5, 0.95], [0.05, 0.12], [0.95, 0.12]])
     ax.fill(*pts.T, color="#cde2fb", zorder=1)
     ax.plot(*np.vstack([pts, pts[:1]]).T, color=BLUE, lw=2, zorder=2)
-    labels = ["Invisible\n(nobody sees it)", "Carries lots of data\n(many bits)", "Survives edits\n(JPEG, resizing…)"]
+    labels = ["Invisibility\n(nobody sees it)", "Capacity\n(how many bits)", "Robustness\n(survives edits)"]
     offsets = [(0, 0.08), (-0.02, -0.12), (0.02, -0.12)]
     for (x, y), t, (dx, dy) in zip(pts, labels, offsets):
         ax.text(x + dx, y + dy, t, ha="center", va="center", fontsize=10, color=INK)
@@ -158,29 +158,31 @@ def fig_hook(dct_marked):
     show_images([COFFEE, dct_marked], ["Photo A", "Photo B"], "p1_hook_side_by_side.png", size=4.5)
     diff = dct_marked.astype(float).mean(axis=2) - COFFEE.astype(float).mean(axis=2)
     amplified = np.clip(128 + 50 * diff, 0, 255)
-    show_images([amplified], ["Photo B minus photo A, made 50× stronger"], "p1_hook_diff_x50.png", size=6)
+    show_images([amplified], ["How much each pixel changed (changes ×50; mid-grey = no change)"],
+                "p1_hook_diff_x50.png", size=6)
+    fig_hook_pixels(dct_marked)
 
 
-def fig_scorecard(results):
-    names = list(results)
-    edits = list(EDITS)
-    grid = np.array([[100 * results[n]["accuracy"][e] for e in edits] for n in names])
-    fig, ax = plt.subplots(figsize=(10, 0.65 * len(names) + 1.6))
-    ax.imshow(grid, cmap=matplotlib.colors.LinearSegmentedColormap.from_list(
-        "blue", ["#f0efec", "#cde2fb", "#6da7ec", "#2a78d6", "#184f95"]), vmin=40, vmax=100, aspect="auto")
-    for i in range(len(names)):
-        for j in range(len(edits)):
-            v = grid[i, j]
-            ax.text(j, i, f"{v:.0f}%", ha="center", va="center", fontsize=10,
-                    color="white" if v >= 85 else INK)
-    ax.set_xticks(range(len(edits)), edits, rotation=20, ha="right")
-    ax.set_yticks(range(len(names)), [f"{n}  ({results[n]['psnr']:.0f} dB)" for n in names])
-    ax.tick_params(length=0)
-    for s in ax.spines.values():
-        s.set_visible(False)
-    ax.set_title("Bits that came back right (50% = coin flip).  dB = how invisible: higher is harder to see",
-                 loc="left", fontsize=11)
-    save(fig, "p1_scorecard_heatmap.png")
+def fig_hook_pixels(dct_marked, y0=150, x0=300, n=5):
+    """The red values of a 5x5 patch in photo A and photo B, and the difference."""
+    a = COFFEE[y0:y0 + n, x0:x0 + n, 0].astype(int)
+    b = dct_marked[y0:y0 + n, x0:x0 + n, 0].astype(int)
+    fig, axes = plt.subplots(1, 3, figsize=(10, 3.6))
+    for ax, grid, title in zip(axes, [a, b, b - a], ["Photo A", "Photo B", "B minus A"]):
+        ax.imshow(np.zeros((n, n)), cmap="Greys", vmin=0, vmax=1)
+        for i in range(n):
+            for j in range(n):
+                v = grid[i, j]
+                txt = f"{v:+d}" if title == "B minus A" and v else str(v)
+                color = BLUE if title == "B minus A" and v else INK
+                ax.text(j, i, txt, ha="center", va="center", fontsize=12, color=color)
+        for k in np.arange(-0.5, n, 1):
+            ax.axhline(k, color=GRID, lw=1); ax.axvline(k, color=GRID, lw=1)
+        ax.set_xticks([]); ax.set_yticks([])
+        ax.set_title(title, fontsize=12, color=INK)
+    fig.suptitle("Red values (0–255) of the same 5×5 pixels", fontsize=12, color=INK)
+    fig.tight_layout()
+    save(fig, "p1_hook_pixels.png")
 
 
 def check_dwtdct_on_more_images():
@@ -199,8 +201,12 @@ def check_dwtdct_on_more_images():
     print("\n".join(lines))
 
 
+def survival_chart(results, path, title):
+    charts.survival_chart(results, list(EDITS), RANDOM_GUESS_RANGE, path, title)
+
+
 def main():
-    fig_bitplanes(); fig_dct_patterns(); fig_dct_which_stripes(); fig_edits_grid(); fig_tradeoff()
+    fig_bitplanes(); fig_message_bits(); fig_dct_patterns(); fig_dct_which_stripes(); fig_edits_grid(); fig_tradeoff()
 
     methods = [LSB(), DCTSpreadSpectrum(), InvisibleWatermark("dwtDct"), InvisibleWatermark("dwtDctSvd"),
                TrustMarkMethod()]
@@ -212,18 +218,18 @@ def main():
     fig_hook(dct_marked)
     fig_visible_vs_invisible(dct_marked)
 
-    survival_chart({"LSB": results["LSB"]}, "p1_lsb_survival.png", "Method A, LSB: hidden in the last digit")
-    survival_chart({"DCT (ours)": results["DCT (ours)"]}, "p1_dct_survival.png",
-                   "Method B, our DCT: hidden in the middle stripes")
+    survival_chart({"LSB": results["LSB"]}, FIG / "p1_lsb_survival.png", "Method A, LSB: hidden in the last digit")
+    survival_chart({"DCT (ours)": results["DCT (ours)"]}, FIG / "p1_dct_survival.png",
+                   "Method B, our DCT: hidden in the middle frequencies")
     survival_chart({"dwtDct (library default)": results["invisible-watermark (dwtDct)"],
                     "dwtDctSvd": results["invisible-watermark (dwtDctSvd)"]},
-                   "p1_iw_survival.png", "Method C, invisible-watermark: the two frequency methods")
-    survival_chart({"TrustMark": results["TrustMark"]}, "p1_trustmark_survival.png",
+                   FIG / "p1_iw_survival.png", "Method C, invisible-watermark: the two frequency methods")
+    survival_chart({"TrustMark": results["TrustMark"]}, FIG / "p1_trustmark_survival.png",
                    "Method D, TrustMark: a trained neural network")
 
     four = {k: results[k] for k in ["LSB", "DCT (ours)", "invisible-watermark (dwtDctSvd)", "TrustMark"]}
     four = {{"invisible-watermark (dwtDctSvd)": "invisible-watermark"}.get(k, k): v for k, v in four.items()}
-    fig_scorecard(four)
+    charts.scorecard_heatmap(four, list(EDITS), RANDOM_GUESS_RANGE, FIG / "p1_scorecard_heatmap.png")
     save_csv(results, FIG / "p1_scorecard.csv")
     check_dwtdct_on_more_images()
 
