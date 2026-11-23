@@ -1,0 +1,167 @@
+"""Our learned watermark: an encoder network, a noise layer, and a decoder network (HiDDeN-style).
+
+- Encoder: takes an image and a 32-bit message, outputs the watermarked image.
+- Noise layer: damages the watermarked image during training (JPEG, resizing, cropping, blur,
+  brightness, rotation, noise), so the decoder learns to read the message despite edits.
+- Decoder: takes a (possibly edited) image, outputs one score per bit (above 0 means "1").
+
+Both networks are fully convolutional and the decoder ends with global average pooling, so they
+accept images of any size. We train on 256x256 crops and test on full 512-pixel images.
+Design credit: HiDDeN (Zhu et al., 2018, https://arxiv.org/abs/1807.09937).
+"""
+import io
+import math
+import random
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+
+N_BITS = 32
+
+
+def conv_block(c_in, c_out, stride=1):
+    """3x3 convolution -> batch normalisation -> ReLU: the basic building block of both networks."""
+    return nn.Sequential(nn.Conv2d(c_in, c_out, 3, stride, padding=1),
+                         nn.BatchNorm2d(c_out), nn.ReLU(inplace=True))
+
+
+class Encoder(nn.Module):
+    def __init__(self, n_bits=N_BITS, ch=64, strength=0.1, bound=True, flat_free=True):
+        super().__init__()
+        self.strength = strength                           # largest change allowed per pixel (0-1 scale)
+        self.bound = bound                                 # False: HiDDeN-style, no limit on the change
+        self.flat_free = flat_free                         # remove the flat colour shift (see forward)
+        self.features = nn.Sequential(conv_block(3, ch), conv_block(ch, ch), conv_block(ch, ch), conv_block(ch, ch))
+        self.mix = conv_block(ch + n_bits + 3, ch)       # image features + message + the image itself
+        self.out = nn.Conv2d(ch, 3, 1)                     # 1x1 conv down to an RGB change ("residual")
+
+    def forward(self, image, bits):
+        """image: (B,3,H,W) in [0,1]; bits: (B,32) of 0/1. Returns the watermarked image."""
+        b, _, h, w = image.shape
+        # Copy the message onto every pixel position, so it works at any image size.
+        msg = (bits * 2 - 1).view(b, -1, 1, 1).expand(-1, -1, h, w)
+        x = self.mix(torch.cat([self.features(image), msg, image], dim=1))
+        r = self.out(x)
+        if self.bound:
+            # tanh keeps each change within +-strength. Caveat: where the change hits the limit, tanh is
+            # flat, so those pixels stop giving any learning signal.
+            r = self.strength * torch.tanh(r)
+        # Remove the flat colour shift (the average change per image and colour channel). Without this,
+        # the encoder takes a shortcut: it tints the whole image (a bit redder for one bit, greener for
+        # another), which only has room for ~3 bits and stalls training. Now bits must go into a pattern.
+        if self.flat_free:
+            r = r - r.mean(dim=(2, 3), keepdim=True)
+        y = image + r
+        # Keep pixels in 0-1, but let the learning signal pass as if no clipping happened
+        # (clipping has zero slope at the edges, which stops learning there).
+        return y + (y.clamp(0, 1) - y).detach()
+
+
+class Decoder(nn.Module):
+    def __init__(self, n_bits=N_BITS, ch=64, full_res=False):
+        super().__init__()
+        # full_res=True is HiDDeN's decoder: every layer keeps the full image size (stride 1), so fine
+        # patterns are still there when the network decides. The default halves the size three times
+        # (stride 2): 4-6x faster, but it averages away detail early.
+        s = 1 if full_res else 2
+        self.layers = nn.Sequential(
+            conv_block(3, ch), conv_block(ch, ch, stride=s), conv_block(ch, ch),
+            conv_block(ch, ch, stride=s), conv_block(ch, ch), conv_block(ch, ch, stride=s),
+            conv_block(ch, ch), nn.Conv2d(ch, n_bits, 3, padding=1))
+        self.pool = nn.AdaptiveAvgPool2d(1)                # global average pooling: any size -> 1x1
+        self.head = nn.Linear(n_bits, n_bits)
+
+    def forward(self, image):
+        """Returns (B,32) scores; a score above 0 means the bit is read as 1."""
+        return self.head(self.pool(self.layers(image)).flatten(1))
+
+
+def build_models(cfg: dict):
+    """Encoder and decoder from a settings dict (train.py's arguments, or the 'args' saved in a checkpoint).
+    Missing keys fall back to the values older checkpoints were trained with."""
+    n_bits, ch = cfg.get("bits", N_BITS), cfg.get("ch", 32)
+    enc = Encoder(n_bits=n_bits, ch=ch, bound=cfg.get("bound", True), flat_free=cfg.get("flat_free", True))
+    dec = Decoder(n_bits=n_bits, ch=cfg.get("dec_ch") or ch, full_res=cfg.get("dec_full_res", False))
+    return enc, dec
+
+
+def message_loss(scores, bits, kind="bce"):
+    """How wrong the read-back bits are. bce: binary cross-entropy on the scores.
+    mse: HiDDeN's squared error between output and the 0/1 bits, with output = score / 2 + 0.5."""
+    if kind == "bce":
+        return F.binary_cross_entropy_with_logits(scores.float(), bits)
+    return F.mse_loss(scores.float() / 2 + 0.5, bits)
+
+
+# ---------------------------------------------------------------- noise layer
+def _jpeg_real(x, quality):
+    """Real JPEG on each image (through Pillow, on the CPU)."""
+    out = []
+    for img in x.detach().clamp(0, 1).mul(255).round().byte().permute(0, 2, 3, 1).cpu().numpy():
+        buf = io.BytesIO()
+        Image.fromarray(img).save(buf, "JPEG", quality=quality)
+        out.append(np.array(Image.open(buf).convert("RGB")))
+    return torch.from_numpy(np.stack(out)).permute(0, 3, 1, 2).float().div(255).to(x.device)
+
+
+def jpeg(x, quality):
+    """Real JPEG going forward; for learning, pretend it was 'no change' (a straight-through estimate).
+
+    JPEG rounds numbers, which has no useful slope for training. So the forward pass uses the real
+    JPEG result, and the backward pass lets the learning signal through as if nothing happened.
+    """
+    return x + (_jpeg_real(x, quality) - x).detach()
+
+
+def resize_and_back(x, factor):
+    h, w = x.shape[-2:]
+    small = F.interpolate(x, size=(max(8, int(h * factor)), max(8, int(w * factor))), mode="bilinear",
+                          align_corners=False, antialias=True)
+    return F.interpolate(small, size=(h, w), mode="bilinear", align_corners=False)
+
+
+def crop_and_back(x, frac):
+    """Trim `frac` off every side, stretch back to the original size (like common.attacks.crop_edges)."""
+    h, w = x.shape[-2:]
+    dy, dx = int(h * frac), int(w * frac)
+    return F.interpolate(x[..., dy:h - dy, dx:w - dx], size=(h, w), mode="bilinear", align_corners=False)
+
+
+def gaussian_blur(x, sigma):
+    r = max(1, math.ceil(3 * sigma))
+    k = torch.exp(-torch.arange(-r, r + 1, device=x.device, dtype=x.dtype) ** 2 / (2 * sigma ** 2))
+    k = (k / k.sum()).view(1, 1, 1, -1).repeat(3, 1, 1, 1)
+    x = F.conv2d(F.pad(x, (r, r, 0, 0), mode="reflect"), k, groups=3)
+    return F.conv2d(F.pad(x, (0, 0, r, r), mode="reflect"), k.transpose(2, 3), groups=3)
+
+
+def rotate(x, degrees):
+    a = math.radians(degrees)
+    theta = torch.tensor([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0]],
+                         dtype=x.dtype, device=x.device).unsqueeze(0).expand(x.shape[0], -1, -1)
+    grid = F.affine_grid(theta, x.shape, align_corners=False)
+    return F.grid_sample(x, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+
+
+# Each training step picks one of these at random, with random strength. Ranges cover the
+# scorecard's edits (JPEG 50-90, half size, 5% crop, blur radius 1, 1.2x brightness, 5 degrees).
+NOISES = {
+    "none":       lambda x: x,
+    "jpeg":       lambda x: jpeg(x, random.randint(40, 95)),
+    "resize":     lambda x: resize_and_back(x, random.uniform(0.4, 0.9)),
+    "crop":       lambda x: crop_and_back(x, random.uniform(0.02, 0.1)),
+    "blur":       lambda x: gaussian_blur(x, random.uniform(0.5, 1.5)),
+    "brightness": lambda x: (x * random.uniform(0.7, 1.3)).clamp(0, 1),
+    "rotate":     lambda x: rotate(x, random.uniform(-8, 8)),
+    "gauss":      lambda x: (x + torch.randn_like(x) * random.uniform(0.0, 0.03)).clamp(0, 1),
+}
+
+
+def noise_layer(x, enabled=True):
+    """Damage a batch of watermarked images with one randomly chosen edit."""
+    if not enabled:
+        return x
+    return NOISES[random.choice(list(NOISES))](x)

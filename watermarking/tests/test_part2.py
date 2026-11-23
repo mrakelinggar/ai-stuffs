@@ -1,0 +1,280 @@
+"""Fast checks for the Part 2 training code (seconds on a laptop CPU, no GPU or dataset needed).
+
+They automate the checks we first did by hand: every setting exists, the recipes give the intended
+values, the networks accept any size, the starting loss is at chance, the encoder/decoder pair can
+learn at all on one tiny batch, the resume order is right, and the shortcut detectors catch the
+shortcuts we actually hit.
+"""
+import math
+import re
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from skimage import data
+
+from part2_learned.data import ResumableSampler
+from part2_learned.diagnose import diagnose, red_flags
+from part2_learned.model import Decoder, Encoder, build_models, message_loss
+from part2_learned.train import FIXED_ON_RESUME, parse_args
+
+TRAIN_PY = Path(__file__).resolve().parents[1] / "part2_learned" / "train.py"
+
+
+def photos(n=8, size=32, seed=0):
+    """n small crops of real photos (skimage's sample images), shape (n,3,size,size) in 0-1."""
+    g = np.random.default_rng(seed)
+    srcs = [data.astronaut(), data.coffee(), data.chelsea(), data.rocket()]
+    out = []
+    for i in range(n):
+        a = srcs[i % len(srcs)]
+        y, x = g.integers(0, a.shape[0] - size), g.integers(0, a.shape[1] - size)
+        out.append(a[y:y + size, x:x + size])
+    return torch.from_numpy(np.stack(out)).permute(0, 3, 1, 2).float() / 255
+
+
+# ---------------------------------------------------------------- settings
+def test_every_setting_the_code_uses_exists():
+    """The --seed crash: train.py read args.seed but no --seed option existed."""
+    src = TRAIN_PY.read_text()
+    used = set(re.findall(r"args\.(\w+)", src)) | set(FIXED_ON_RESUME)
+    defined = set(vars(parse_args(["--name", "t"])))
+    assert used <= defined, f"used but not defined: {used - defined}"
+
+
+def test_hidden_recipe_settings():
+    a = parse_args(["--name", "t", "--recipe", "hidden"])
+    assert (a.ch, a.dec_ch, a.dec_full_res, a.bound, a.flat_free) == (64, 64, True, False, False)
+    assert (a.msg_loss, a.lr_schedule, a.img_gate) == ("mse", "constant", 0)
+    assert a.img_weight == a.img_weight_start == pytest.approx(0.0028)
+
+
+def test_explicit_flags_beat_the_recipe():
+    a = parse_args(["--name", "t", "--recipe", "hidden", "--ch", "32", "--bound"])
+    assert a.ch == 32 and a.dec_ch == 32 and a.bound is True
+
+
+# ---------------------------------------------------------------- networks
+@pytest.mark.parametrize("bound,flat_free", [(True, True), (False, False)])
+def test_encoder_output_is_a_valid_image(bound, flat_free):
+    torch.manual_seed(0)
+    enc = Encoder(n_bits=8, ch=8, bound=bound, flat_free=flat_free)
+    x = photos(4)
+    y = enc(x, torch.randint(0, 2, (4, 8)).float())
+    assert y.shape == x.shape
+    assert y.min() >= 0 and y.max() <= 1
+    if bound:
+        assert (y - x).abs().max() <= 2 * enc.strength + 1e-6   # +-strength, x2 after removing the mean
+
+
+def test_flat_free_removes_the_flat_shift():
+    torch.manual_seed(0)
+    enc = Encoder(n_bits=8, ch=8, flat_free=True)
+    x = torch.full((2, 3, 32, 32), 0.5)                          # mid-grey: no clipping
+    y = enc(x, torch.randint(0, 2, (2, 8)).float())
+    assert (y - x).mean(dim=(2, 3)).abs().max() < 1e-5
+
+
+@pytest.mark.parametrize("full_res", [False, True])
+@pytest.mark.parametrize("hw", [(32, 32), (40, 56), (64, 48)])
+def test_decoder_reads_any_size(full_res, hw):
+    dec = Decoder(n_bits=8, ch=8, full_res=full_res)
+    assert dec(torch.rand(2, 3, *hw)).shape == (2, 8)
+
+
+def test_build_models_handles_old_checkpoints():
+    enc, dec = build_models({"ch": 16})                          # older checkpoints saved fewer settings
+    assert enc.bound and enc.flat_free and dec(torch.rand(1, 3, 32, 32)).shape[1] == 32
+
+
+# ---------------------------------------------------------------- loss and learning
+@pytest.mark.parametrize("kind,chance", [("bce", math.log(2)), ("mse", 0.25)])
+def test_message_loss_at_chance(kind, chance):
+    """With scores of 0 (no idea), the loss must equal its 'pure guessing' value."""
+    bits = torch.randint(0, 2, (64, 32)).float()
+    assert message_loss(torch.zeros(64, 32), bits, kind).item() == pytest.approx(chance, rel=1e-4)
+
+
+def test_untrained_pair_starts_near_chance():
+    torch.manual_seed(0)
+    enc, dec = build_models({"bits": 8, "ch": 8})
+    x, bits = photos(8), torch.randint(0, 2, (8, 8)).float()
+    loss = message_loss(dec(enc(x, bits)), bits, "bce").item()
+    assert 0.5 < loss < 1.0, loss                                # ln 2 = 0.69; far off means a broken start
+
+
+def test_pair_can_learn_on_one_tiny_batch():
+    """Overfit-one-batch check: same 8 photos, NEW random messages every step, no image goal.
+    The decoder can't memorise the messages, so it can only pass if the encoder really carries bits.
+
+    The bar is "well above chance" (70%; chance is 50%), not ~100%: on 2026-11-23 even this tiny
+    setup climbed slowly and noisily (79% after 300 steps, 94-98% only after ~2,000). A broken
+    pipeline stays at 50%.
+    """
+    torch.manual_seed(0)
+    enc, dec = Encoder(n_bits=4, ch=16, bound=False, flat_free=False), Decoder(n_bits=4, ch=16, full_res=True)
+    opt = torch.optim.Adam([*enc.parameters(), *dec.parameters()], lr=1e-3)
+    x = photos(8)
+    for _ in range(300):
+        bits = torch.randint(0, 2, (8, 4)).float()
+        loss = message_loss(dec(enc(x, bits)), bits, "bce")
+        opt.zero_grad(); loss.backward(); opt.step()
+    enc.eval(), dec.eval()
+    with torch.no_grad():
+        bits = torch.randint(0, 2, (64, 4)).float()
+        acc = ((dec(enc(x.repeat(8, 1, 1, 1), bits)) > 0).float() == bits).float().mean().item()
+    assert acc > 0.7, acc
+
+
+# ---------------------------------------------------------------- resume
+def test_resume_continues_the_same_order():
+    s = ResumableSampler(n=100, batch=10, seed=3)
+    s.set_position(epoch=2)
+    full = list(s)
+    s.set_position(epoch=2, start_batch=4)
+    assert list(s) == full[40:]
+    s.set_position(epoch=3)
+    assert list(s) != full                                       # a new epoch reshuffles
+
+
+# ---------------------------------------------------------------- shortcut detectors
+class FakeEncoder(torch.nn.Module):
+    """Encodes bits in a chosen (bad) way, to check that the detectors notice."""
+
+    def __init__(self, mode):
+        super().__init__()
+        self.mode = mode
+
+    def forward(self, x, bits):
+        s = (bits[:, :3] * 2 - 1)[..., None, None]               # first 3 bits -> R, G, B
+        if self.mode == "nothing":
+            return x
+        if self.mode == "tint":
+            return (x + 0.08 * s).clamp(0, 1)
+        if self.mode == "grade":
+            return (x + 0.3 * s * (x - x.mean(dim=(2, 3), keepdim=True))).clamp(0, 1)
+        raise ValueError(self.mode)
+
+
+class FakeDecoder(torch.nn.Module):
+    def __init__(self, n_bits):
+        super().__init__()
+        self.n_bits = n_bits
+
+    def forward(self, y):
+        return torch.zeros(len(y), self.n_bits)
+
+
+@pytest.mark.parametrize("mode,expected", [("nothing", "hiding nothing"), ("tint", "colour-tint shortcut"),
+                                           ("grade", "colour-grading shortcut")])
+def test_detectors_catch_the_shortcuts_we_hit(mode, expected):
+    x = photos(32, size=64)
+    flags = red_flags(diagnose(FakeEncoder(mode), FakeDecoder(8), x, n_bits=8))
+    assert any(f.startswith(expected) for f in flags), flags
+
+
+def test_same_accuracy_under_every_edit_is_flagged():
+    d = diagnose(FakeEncoder("tint"), FakeDecoder(8), photos(8, size=64), n_bits=8)
+    flags = red_flags(d, {"none": 0.62, "jpeg50": 0.62, "blur": 0.62, "rot5": 0.615})
+    assert any("same under every edit" in f for f in flags), flags
+
+
+# ---------------------------------------------------------------- end to end
+def _fake_dataset(folder, n_train=8, n_val=4):
+    """Write a few real-photo crops under real IDs from the ID list, so Crops() finds them."""
+    import csv
+    from PIL import Image
+    from part2_learned.data import IDS_CSV
+    rows = list(csv.DictReader(open(IDS_CSV)))
+    want = {"train": n_train, "val": n_val}
+    pics = photos(n_train + n_val, size=96)
+    i = 0
+    for r in rows:
+        if want.get(r["split"], 0) > 0:
+            want[r["split"]] -= 1
+            img = (pics[i].permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+            Image.fromarray(img).save(folder / f"{r['id']}.jpg", quality=95)
+            i += 1
+        if not any(want.values()):
+            break
+
+
+def test_training_runs_saves_and_resumes(tmp_path):
+    """A few real training steps through train.main: files written, then resumed, not restarted."""
+    from part2_learned.train import main
+    images, ckpt = tmp_path / "images", tmp_path / "ckpt"
+    images.mkdir()
+    _fake_dataset(images)
+    common = ["--name", "e2e", "--crop", "64", "--ch", "8", "--batch", "4", "--bits", "8", "--workers", "0",
+              "--val-every", "2", "--ckpt-every", "2", "--images", str(images), "--ckpt-dir", str(ckpt),
+              "--no-amp", "--steps", "6", "--no-noise"]
+    # First run stops after 3 steps (a "disconnect"): fake it with a run whose own --steps is 3 would
+    # change a resume-checked setting, so instead run all 6 steps, then delete progress and resume.
+    main(common)
+    for f in ("e2e.pt", "e2e_last.pt", "e2e_log.csv"):
+        assert (ckpt / f).exists(), f
+    from part2_learned.version import code_hash
+    for f in ("e2e.pt", "e2e_last.pt"):                          # every checkpoint says which code made it
+        assert torch.load(ckpt / f, weights_only=False)["code"]["hash"] == code_hash()
+    ck = torch.load(ckpt / "e2e_last.pt", weights_only=False)
+    assert ck["step"] == 6 and (ck["epoch"], ck["batch_in_epoch"]) == (2, 2)  # 8 images / 4 = 2 batches per epoch
+    # Pretend we disconnected at step 2: rewind the resume point, then rerun the same command.
+    ck.update(step=2, epoch=1, batch_in_epoch=0)
+    torch.save(ck, ckpt / "e2e_last.pt")
+    main(common)
+    ck = torch.load(ckpt / "e2e_last.pt", weights_only=False)
+    assert ck["step"] == 6
+    rows = (ckpt / "e2e_log.csv").read_text().strip().splitlines()
+    assert rows[0].startswith("step,") and len(rows) == 1 + 3 + 2            # header, first run, resumed run
+    # The paste-able status report works on this run.
+    from part2_learned.status import status
+    text = status("e2e", ckpt, images, n=4)
+    for part in ("=== STATUS: e2e ===", "settings:", "code version: hash", "progress: step 6 of 6", "diagnosis at step 6", "verdict:",
+                 "=== END e2e ==="):
+        assert part in text, part
+    assert (ckpt / "e2e_change.png").exists()
+
+
+def test_constant_lr_run_can_be_extended(tmp_path):
+    """A finished constant-learning-rate run continues when rerun with a larger --steps."""
+    from part2_learned.train import main
+    images, ckpt = tmp_path / "images", tmp_path / "ckpt"
+    images.mkdir()
+    _fake_dataset(images)
+    common = ["--name", "ext", "--crop", "64", "--ch", "8", "--batch", "4", "--bits", "8", "--workers", "0",
+              "--val-every", "2", "--images", str(images), "--ckpt-dir", str(ckpt), "--no-amp", "--no-noise",
+              "--lr-schedule", "constant"]
+    main(common + ["--steps", "4"])
+    main(common + ["--steps", "6"])
+    assert torch.load(ckpt / "ext_last.pt", weights_only=False)["step"] == 6
+    with pytest.raises(SystemExit):                              # cosine runs still refuse
+        main(common[:-2] + ["--lr-schedule", "cosine", "--steps", "8"])
+
+
+def _fake_diag(acc, psnr):
+    return {"x": torch.zeros(128, 3, 8, 8), "psnr": psnr, "acc": acc, "acc_per_bit": np.full(30, acc),
+            "flat_share": 0.0, "contrast_share": 0.0, "coarse_share": 0.0, "border_share": 0.1, "border_area": 0.2,
+            "corr_flat": np.zeros((30, 3)), "corr_contrast": np.zeros((30, 3))}
+
+
+def test_verdict_reads_real_runs_correctly():
+    """Rows copied from real logs (2026-11-23) must get the verdicts we gave them by hand."""
+    from part2_learned.status import verdict
+    edits = ["none", "jpeg50", "half", "crop", "blur", "bright", "rot5"]
+
+    def rows(data):
+        return [{"step": float(s), "train_acc": t, "val_psnr": p, **{f"val_{e}": v for e, v in zip(edits, vals)}}
+                for s, t, p, vals in data]
+    ref_hidden = rows([(3000, .58, 31.2, [.60, .59, .59, .60, .60, .60, .60]),
+                       (4000, .59, 39.2, [.57, .52, .56, .54, .56, .58, .56]),
+                       (5000, .61, 38.0, [.60, .54, .60, .57, .60, .59, .59]),
+                       (6000, .63, 40.7, [.63, .51, .57, .58, .61, .62, .58]),
+                       (7000, .64, 34.8, [.63, .52, .59, .59, .61, .63, .59])])
+    v = " ".join(verdict(ref_hidden, _fake_diag(.63, 34.8), {"no_noise": True}))
+    assert "LEARNING" in v and "REAL-PATTERN SIGN" in v and "COLLAPSED" not in v
+    w03 = rows([(s, .50, p, [.49] * 7) for s, p in [(1000, 69.8), (1500, 73.0), (2000, 74.7), (2500, 75.8), (3000, 76.3)]])
+    assert "COLLAPSED" in " ".join(verdict(w03, _fake_diag(.49, 76.3)))
+    flat8 = rows([(s, .62, 24.1, [.63] * 7) for s in (500, 1000, 1500, 2000, 2500)])
+    v = " ".join(verdict(flat8, _fake_diag(.62, 24.1)))
+    assert "PLATEAU" in v and "SUSPICIOUS" in v                  # same accuracy under every edit
