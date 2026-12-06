@@ -40,7 +40,7 @@ from torch.utils.data import DataLoader
 from part2_learned.data import IMAGES, Crops, ResumableSampler
 from part2_learned.diagnose import diagnose, red_flags
 from part2_learned.version import code_version, describe
-from part2_learned.model import (N_BITS, build_models, crop_and_back, gaussian_blur, jpeg, message_loss, noise_layer,
+from part2_learned.model import (N_BITS, Discriminator, build_models, crop_and_back, gaussian_blur, jpeg, message_loss, noise_layer,
                                  resize_and_back, rotate)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,7 +56,9 @@ VAL_EDITS = {
     "rot5": lambda x: rotate(x, 5),
 }
 # Settings that define the model or the data order; they must match when resuming.
-FIXED_ON_RESUME = ["ch", "dec_ch", "dec_full_res", "bound", "flat_free", "msg_loss", "lr_schedule", "bits", "crop", "batch", "seed", "steps", "no_noise"]
+FIXED_ON_RESUME = ["ch", "dec_ch", "dec_full_res", "bound", "flat_free", "msg_loss", "lr_schedule", "bits", "crop", "batch", "seed", "steps", "no_noise", "adv_weight"]
+# What a setting was before it existed, for checkpoints saved by older code.
+OLD_DEFAULTS = {"adv_weight": 0.0}
 
 
 def device():
@@ -153,14 +155,17 @@ def parse_args(argv=None):
                     help="message loss: binary cross-entropy, or HiDDeN's mean squared error")
     ap.add_argument("--lr-schedule", choices=["cosine", "constant"], default="cosine",
                     help="cosine: the learning rate falls to 0 by --steps (bad for short test runs)")
+    ap.add_argument("--adv-weight", type=float, default=0.0,
+                    help="weight of the discriminator (adversarial) loss; 0 = no discriminator (HiDDeN: 0.001)")
     ap.add_argument("--recipe", choices=["ours", "hidden"], default="ours",
                     help="hidden: start from HiDDeN's settings (any flag given explicitly still wins)")
     # HiDDeN's settings (paper + the MIT PyTorch reimplementation ando-khachatryan/HiDDeN):
     # 64 channels, full-resolution decoder, unlimited change, MSE message loss, image weight 0.7 on
     # images scaled to [-1, 1] (= 2.8 x MSE on our 0-1 scale = 0.0028 x our x1000 factor), no ramp,
-    # Adam at 1e-3 without a schedule. They trained without noise for the reference model.
+    # Adam at 1e-3 without a schedule, and a discriminator at weight 0.001 (main.py: adversarial_loss=1e-3).
+    # They trained without noise for the reference model.
     HIDDEN = dict(ch=64, dec_full_res=True, bound=False, flat_free=False, msg_loss="mse",
-                  img_weight=0.0028, img_weight_start=0.0028, img_gate=0, lr_schedule="constant")
+                  img_weight=0.0028, img_weight_start=0.0028, img_gate=0, lr_schedule="constant", adv_weight=1e-3)
     first, _ = ap.parse_known_args(argv)
     if first.recipe == "hidden":
         ap.set_defaults(**HIDDEN)
@@ -188,6 +193,11 @@ def main(argv=None):
     sched = (torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.steps) if args.lr_schedule == "cosine"
              else torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.0))
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    # HiDDeN's discriminator, with its own Adam (their code: default settings, i.e. lr 1e-3) and loss scaler.
+    disc = Discriminator().to(dev) if args.adv_weight > 0 else None
+    opt_d = torch.optim.Adam(disc.parameters(), lr=1e-3) if disc else None
+    scaler_d = torch.amp.GradScaler("cuda", enabled=use_amp)
+    d_loss = adv_loss = torch.zeros(())
 
     # ---- resume point: where we are in training
     step, epoch, batch_in_epoch, elapsed = 0, 0, 0, 0.0
@@ -200,7 +210,7 @@ def main(argv=None):
         # --steps may grow when the learning rate is constant (to train a run for longer); with the
         # cosine schedule the whole schedule depends on it, so it must stay the same.
         fixed = [k for k in FIXED_ON_RESUME if not (k == "steps" and args.lr_schedule == "constant")]
-        changed = [k for k in fixed if ck["args"].get(k) != getattr(args, k)]
+        changed = [k for k in fixed if ck["args"].get(k, OLD_DEFAULTS.get(k)) != getattr(args, k)]
         if changed:
             raise SystemExit(f"These settings differ from the saved run: {changed}. "
                              f"Use the same settings, a new --name, or --fresh.")
@@ -208,6 +218,10 @@ def main(argv=None):
         opt.load_state_dict(ck["optimizer"]); sched.load_state_dict(ck["scheduler"])
         if ck["scaler"] and use_amp:                       # empty when saved without mixed precision (e.g. on a Mac)
             scaler.load_state_dict(ck["scaler"])
+        if disc:
+            disc.load_state_dict(ck["disc"]); opt_d.load_state_dict(ck["opt_d"])
+            if ck.get("scaler_d") and use_amp:
+                scaler_d.load_state_dict(ck["scaler_d"])
         set_rng_states(ck["rng"])
         step, epoch, batch_in_epoch, elapsed = ck["step"], ck["epoch"], ck["batch_in_epoch"], ck["elapsed"]
         best = ck.get("best", best)
@@ -237,6 +251,8 @@ def main(argv=None):
     def checkpoint():
         save_atomic({"encoder": enc.state_dict(), "decoder": dec.state_dict(), "optimizer": opt.state_dict(),
                      "scheduler": sched.state_dict(), "scaler": scaler.state_dict(), "rng": rng_states(),
+                     "disc": disc.state_dict() if disc else None, "opt_d": opt_d.state_dict() if disc else None,
+                     "scaler_d": scaler_d.state_dict() if disc else None,
                      "step": step, "epoch": epoch, "batch_in_epoch": batch_in_epoch, "best": best,
                      "gate_step": gate_step, "train_acc": train_acc,
                      "elapsed": elapsed + time.time() - t0, "code": version, "args": vars(args) | {"ckpt_dir": str(args.ckpt_dir),
@@ -263,8 +279,24 @@ def main(argv=None):
                 w = args.img_weight_start + (args.img_weight - args.img_weight_start) * frac
             else:
                 w = 0.0
+            if disc:
+                # Discriminator step (HiDDeN's train_on_batch): originals labelled 1, watermarked images
+                # (detached, so this step doesn't touch the encoder) labelled 0.
+                with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                    d_real, d_fake = disc(x), disc(y.detach())
+                    d_loss = (F.binary_cross_entropy_with_logits(d_real.float(), torch.ones_like(d_real.float()))
+                              + F.binary_cross_entropy_with_logits(d_fake.float(), torch.zeros_like(d_fake.float())))
+                opt_d.zero_grad(set_to_none=True)
+                scaler_d.scale(d_loss).backward()
+                scaler_d.step(opt_d); scaler_d.update()
+                # Encoder's adversarial loss: make the watermarked image pass as an original (label 1).
+                with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                    d_enc = disc(y).float()
+                    adv_loss = F.binary_cross_entropy_with_logits(d_enc, torch.ones_like(d_enc))
             train_acc = 0.98 * train_acc + 0.02 * ((scores.detach() > 0).float() == bits).float().mean().item()
             loss = msg_loss + w * img_loss * 1000          # MSE is tiny (~1e-4); x1000 puts it on a similar scale
+            if disc:
+                loss = loss + args.adv_weight * adv_loss
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(opt); scaler.update(); sched.step()
@@ -281,7 +313,8 @@ def main(argv=None):
                               *[f"{acc[k]:.4f}" for k in VAL_EDITS], f"{secs:.0f}"])
                 log_file.flush()
                 print(f"step {step:>6} | epoch {epoch} | w {w:6.4g} | train {100 * train_acc:3.0f}% | PSNR {p:5.1f} dB | " +
-                      " ".join(f"{k} {100 * v:3.0f}%" for k, v in acc.items()) + f" | {secs / 60:.1f} min", flush=True)
+                      " ".join(f"{k} {100 * v:3.0f}%" for k, v in acc.items()) + (f" | disc {d_loss.item():.2f} adv {adv_loss.item():.2f}" if disc else "")
+                      + f" | {secs / 60:.1f} min", flush=True)
                 for line in red_flags(diagnose(enc, dec, val[0].to(dev), args.bits), acc):
                     print("  WARNING: " + line, flush=True)
                 weights = {"encoder": enc.state_dict(), "decoder": dec.state_dict(), "step": step, "code": version,

@@ -56,7 +56,10 @@ def verdict(rows, d, cfg=None):
         out.append("COLLAPSED: the encoder hides nothing (very high PSNR, bits guessed). Stop this run.")
     elif flags:
         out.append("SUSPICIOUS: red flags below suggest a shortcut, not a real watermark.")
-    if slope is not None:
+    collapsed = psnr > 55 and acc_none < 0.55
+    if collapsed:
+        pass                                                  # trend and edit lines would only add noise
+    elif slope is not None:
         pts = slope * 100
         if acc_none >= 0.95:
             out.append(f"GOOD: {acc_none:.0%} of bits read with no edit.")
@@ -68,7 +71,7 @@ def verdict(rows, d, cfg=None):
             out.append(f"PLATEAU: training accuracy flat ({pts:+.1f} points per 1,000 steps) at {acc_none:.0%}.")
     else:
         out.append("TOO EARLY: fewer than 3 validation checks; no trend yet.")
-    if edits:
+    if edits and not collapsed:
         spread = max(edits.values()) - min(edits.values())
         if spread >= 0.03 and 0.55 < acc_none:
             weakest = min(edits, key=edits.get)

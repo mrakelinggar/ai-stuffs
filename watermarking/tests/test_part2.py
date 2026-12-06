@@ -48,6 +48,7 @@ def test_hidden_recipe_settings():
     assert (a.ch, a.dec_ch, a.dec_full_res, a.bound, a.flat_free) == (64, 64, True, False, False)
     assert (a.msg_loss, a.lr_schedule, a.img_gate) == ("mse", "constant", 0)
     assert a.img_weight == a.img_weight_start == pytest.approx(0.0028)
+    assert a.adv_weight == pytest.approx(1e-3)                  # HiDDeN's discriminator weight
 
 
 def test_explicit_flags_beat_the_recipe():
@@ -174,6 +175,43 @@ def test_detectors_catch_the_shortcuts_we_hit(mode, expected):
     assert any(f.startswith(expected) for f in flags), flags
 
 
+class BorderEncoder(torch.nn.Module):
+    """Hides the first 3 bits as a brightness step in the outer 4 rows (one bit per colour channel)."""
+    def forward(self, x, bits):
+        y = x.clone()
+        y[:, :, :4] += 0.1 * (bits[:, :3] * 2 - 1)[..., None, None]
+        return y.clamp(0, 1)
+
+
+class BorderDecoder(torch.nn.Module):
+    def __init__(self, n_bits):
+        super().__init__()
+        self.n_bits = n_bits
+
+    def forward(self, y):
+        s = y[:, :, :4].mean(dim=(2, 3)) - y[:, :, 4:8].mean(dim=(2, 3))
+        return torch.cat([s, torch.zeros(len(y), self.n_bits - 3)], dim=1)
+
+
+def test_border_shortcut_is_flagged_only_when_the_decoder_needs_the_border():
+    x = photos(32, size=64)
+    d = diagnose(BorderEncoder(), BorderDecoder(8), x, n_bits=8)
+    assert d["acc_border_reset"] < d["acc"] - 0.1 and d["acc_border_only"] > 0.6
+    assert any(f.startswith("border shortcut") for f in red_flags(d))
+    d = diagnose(BorderEncoder(), FakeDecoder(8), x, n_bits=8)      # change in the border, but nothing reads it
+    assert not any(f.startswith("border shortcut") for f in red_flags(d))
+
+
+def test_few_bits_flag_needs_the_rest_near_chance():
+    """ref_hidden at 10k (2026-11-23): one bit at 100%, the rest 54-81%. That's slow learning, not a shortcut."""
+    d = diagnose(FakeEncoder("nothing"), FakeDecoder(30), photos(16, size=32), n_bits=30)
+    d["psnr"] = 39.0
+    d["acc_per_bit"] = np.array([1.0] + [0.66] * 29); d["acc"] = 0.67
+    assert not any(f.startswith("only") for f in red_flags(d))
+    d["acc_per_bit"] = np.array([1.0] * 3 + [0.5] * 27); d["acc"] = 0.55
+    assert any(f.startswith("only 3 of 30") for f in red_flags(d))
+
+
 def test_same_accuracy_under_every_edit_is_flagged():
     d = diagnose(FakeEncoder("tint"), FakeDecoder(8), photos(8, size=64), n_bits=8)
     flags = red_flags(d, {"none": 0.62, "jpeg50": 0.62, "blur": 0.62, "rot5": 0.615})
@@ -274,7 +312,58 @@ def test_verdict_reads_real_runs_correctly():
     v = " ".join(verdict(ref_hidden, _fake_diag(.63, 34.8), {"no_noise": True}))
     assert "LEARNING" in v and "REAL-PATTERN SIGN" in v and "COLLAPSED" not in v
     w03 = rows([(s, .50, p, [.49] * 7) for s, p in [(1000, 69.8), (1500, 73.0), (2000, 74.7), (2500, 75.8), (3000, 76.3)]])
-    assert "COLLAPSED" in " ".join(verdict(w03, _fake_diag(.49, 76.3)))
+    v = " ".join(verdict(w03, _fake_diag(.49, 76.3)))
+    assert "COLLAPSED" in v and "SLOW" not in v and "PLATEAU" not in v
     flat8 = rows([(s, .62, 24.1, [.63] * 7) for s in (500, 1000, 1500, 2000, 2500)])
     v = " ".join(verdict(flat8, _fake_diag(.62, 24.1)))
     assert "PLATEAU" in v and "SUSPICIOUS" in v                  # same accuracy under every edit
+
+
+# ---------------------------------------------------------------- discriminator (HiDDeN's adversary)
+@pytest.mark.parametrize("hw", [32, 48])
+def test_discriminator_gives_one_logit_per_image(hw):
+    from part2_learned.model import Discriminator
+    assert Discriminator(ch=8)(torch.rand(3, 3, hw, hw)).shape == (3, 1)
+
+
+def test_training_with_discriminator_saves_and_resumes(tmp_path):
+    """--adv-weight trains the discriminator, keeps it in the resume point, and restores it on resume."""
+    from part2_learned.train import main
+    images, ckpt = tmp_path / "images", tmp_path / "ckpt"
+    images.mkdir()
+    _fake_dataset(images)
+    common = ["--name", "adv", "--crop", "64", "--ch", "8", "--batch", "4", "--bits", "8", "--workers", "0",
+              "--val-every", "2", "--images", str(images), "--ckpt-dir", str(ckpt), "--no-amp",
+              "--lr-schedule", "constant", "--adv-weight", "0.001"]
+    main(common + ["--steps", "4"])                          # with noise on (the default) as well
+    ck = torch.load(ckpt / "adv_last.pt", weights_only=False)
+    assert ck["disc"] is not None and ck["opt_d"]["state"], "discriminator not trained or not saved"
+    before = {k: v.clone() for k, v in ck["disc"].items()}
+    main(common + ["--steps", "6"])
+    ck = torch.load(ckpt / "adv_last.pt", weights_only=False)
+    assert ck["step"] == 6
+    assert any(not torch.equal(before[k], v) for k, v in ck["disc"].items()), "discriminator did not keep training"
+    with pytest.raises(SystemExit):                          # dropping the discriminator mid-run is refused
+        main(common[:-2] + ["--adv-weight", "0", "--steps", "8"])
+
+
+def test_old_checkpoints_resume_without_a_discriminator(tmp_path):
+    """Runs saved before --adv-weight existed count as adv_weight 0: they resume with 0, refuse 0.001."""
+    from part2_learned.train import main
+    images, ckpt = tmp_path / "images", tmp_path / "ckpt"
+    images.mkdir()
+    _fake_dataset(images)
+    common = ["--name", "old", "--crop", "64", "--ch", "8", "--batch", "4", "--bits", "8", "--workers", "0",
+              "--val-every", "2", "--images", str(images), "--ckpt-dir", str(ckpt), "--no-amp", "--no-noise",
+              "--lr-schedule", "constant"]
+    main(common + ["--steps", "2"])
+    ck = torch.load(ckpt / "old_last.pt", weights_only=False)
+    for k in ("adv_weight",):
+        ck["args"].pop(k)
+    for k in ("disc", "opt_d", "scaler_d"):
+        ck.pop(k)
+    torch.save(ck, ckpt / "old_last.pt")
+    main(common + ["--steps", "4"])
+    assert torch.load(ckpt / "old_last.pt", weights_only=False)["step"] == 4
+    with pytest.raises(SystemExit):
+        main(common + ["--steps", "6", "--adv-weight", "0.001"])

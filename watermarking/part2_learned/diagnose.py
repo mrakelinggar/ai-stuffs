@@ -6,6 +6,10 @@ Prints the numbers and any red flags, and saves <run>_change.png (original | wat
 change x10, grey = no change) next to the checkpoint. train.py runs the same checks at every
 validation and prints the red flags.
 
+The border test puts the outer pixels back to the original and reads the bits again: if accuracy
+drops, the decoder relies on the border (fragile to cropping). Extra change in the border alone is
+not flagged; zero padding in the convolutions often leaves some there.
+
 The red-flag thresholds are rules of thumb from our own failed runs (a collapse to "hide nothing",
 a colour-tint shortcut and a colour-grading shortcut), not standard values.
 """
@@ -38,28 +42,43 @@ def _corr(bits, feats):
 
 
 @torch.no_grad()
-def diagnose(enc, dec, x, n_bits, seed=1):
-    """Watermark a batch x (B,3,H,W in 0-1) with fixed random messages and measure what the change is made of."""
+def diagnose(enc, dec, x, n_bits, seed=1, chunk=16):
+    """Watermark a batch x (B,3,H,W in 0-1) with fixed random messages and measure what the change is made of.
+
+    The networks run `chunk` images at a time (a full-resolution decoder on 128 images of 256 px at
+    once needs more GPU memory than Colab has); the measurements are then made on the CPU.
+    """
     was_training = enc.training, dec.training
     enc.eval(), dec.eval()
-    bits = torch.randint(0, 2, (len(x), n_bits), generator=torch.Generator().manual_seed(seed)).float().to(x.device)
-    y = enc(x, bits).float()
-    y = (y * 255).round() / 255                                  # saved as an 8-bit image
-    ok = ((dec(y).float() > 0).float() == bits).float()
-    enc.train(was_training[0]), dec.train(was_training[1])
+    dev = x.device
+    bits = torch.randint(0, 2, (len(x), n_bits), generator=torch.Generator().manual_seed(seed)).float()
+    h, w = x.shape[-2:]
+    m = torch.zeros(1, 1, h, w)                                  # border mask: the outer e pixels on every side
+    e = max(1, min(16, h // 8, w // 8))
+    m[..., :e, :] = 1; m[..., -e:, :] = 1; m[..., :e] = 1; m[..., -e:] = 1
+    mb = m.to(dev)
+    ys, oks, oks_reset, oks_only = [], [], [], []
 
-    x = x.float()
+    def read(img, bb):
+        return ((dec(img).float() > 0).float() == bb).float().cpu()
+
+    for i in range(0, len(x), chunk):
+        xb, bb = x[i:i + chunk], bits[i:i + chunk].to(dev)
+        yb = (enc(xb, bb).float() * 255).round() / 255             # saved as an 8-bit image
+        oks.append(read(yb, bb))
+        oks_reset.append(read(yb * (1 - mb) + xb.float() * mb, bb))   # border put back to the original
+        oks_only.append(read(xb.float() * (1 - mb) + yb * mb, bb))    # only the border change kept
+        ys.append(yb.cpu())
+    enc.train(was_training[0]), dec.train(was_training[1])
+    y, ok, x = torch.cat(ys), torch.cat(oks), x.float().cpu()
+    ok_reset, ok_only = torch.cat(oks_reset), torch.cat(oks_only)
     r = y - x
     energy = (r ** 2).sum().item() or 1e-12
     flat = r.mean(dim=(2, 3))                                    # flat colour shift per image and channel
     xc = x - x.mean(dim=(2, 3), keepdim=True)
     gain = (r * xc).sum(dim=(2, 3)) / (xc * xc).sum(dim=(2, 3)).clamp_min(1e-12)   # contrast change per channel
-    h, w = r.shape[-2:]
     k = max(1, min(32, h // 4, w // 4))
     low = F.interpolate(F.avg_pool2d(r, k), size=(h, w), mode="bilinear", align_corners=False)
-    m = torch.zeros_like(r[:1, :1])
-    e = max(1, min(16, h // 8, w // 8))
-    m[..., :e, :] = 1; m[..., -e:, :] = 1; m[..., :e] = 1; m[..., -e:] = 1
     b_np = bits.cpu().numpy()
     return {
         "x": x, "y": y,
@@ -71,9 +90,21 @@ def diagnose(enc, dec, x, n_bits, seed=1):
         "coarse_share": (low ** 2).sum().item() / energy,
         "border_share": (r ** 2 * m).sum().item() / energy,
         "border_area": m.mean().item(),
+        "border_px": e,
+        "acc_border_reset": ok_reset.mean().item(),             # does the decoder need the border?
+        "acc_per_bit_border_reset": ok_reset.mean(0).numpy(),
+        "acc_border_only": ok_only.mean().item(),               # can the border alone carry the bits?
         "corr_flat": _corr(b_np, flat.cpu().numpy()),             # bits x (R, G, B)
         "corr_contrast": _corr(b_np, gain.cpu().numpy()),
     }
+
+
+def _border_drop(d):
+    """Accuracy lost when the border is put back to the original: overall, largest single bit, which bit."""
+    if "acc_border_reset" not in d:
+        return 0.0, 0.0, None
+    per = d["acc_per_bit"] - d["acc_per_bit_border_reset"]
+    return d["acc"] - d["acc_border_reset"], float(per.max()), int(per.argmax())
 
 
 def red_flags(d, acc_by_edit=None):
@@ -83,10 +114,12 @@ def red_flags(d, acc_by_edit=None):
     if d["psnr"] > 55 and d["acc"] < 0.55:
         out.append(f"hiding nothing: the change is almost zero (PSNR {d['psnr']:.0f} dB) and bits are guessed "
                    f"({d['acc']:.0%}). The image goal is winning; lower the image weight.")
-    good = int((d["acc_per_bit"] >= 0.9).sum())
-    n = len(d["acc_per_bit"])
-    if not few and 0 < good < n and d["acc"] < 0.85:
-        out.append(f"only {good} of {n} bits are read (>= 90%); the rest are guessed. Typical of a shortcut.")
+    per_bit = d["acc_per_bit"]
+    good, n = int((per_bit >= 0.9).sum()), len(per_bit)
+    rest = per_bit[per_bit < 0.9]
+    if not few and 0 < good < n and rest.mean() < 0.6:          # a few bits read, the rest near chance
+        out.append(f"only {good} of {n} bits are read (>= 90%); the rest are guessed "
+                   f"(average {rest.mean():.0%}). Typical of a shortcut.")
     tint = np.abs(d["corr_flat"]).max(1)
     if not few and d["flat_share"] > 0.4 and (tint > 0.6).any():
         out.append(f"colour-tint shortcut: {d['flat_share']:.0%} of the change is a flat colour shift, "
@@ -95,9 +128,12 @@ def red_flags(d, acc_by_edit=None):
     if not few and d["contrast_share"] > 0.25 and (grade > 0.6).any():
         out.append(f"colour-grading shortcut: {d['contrast_share']:.0%} of the change is a contrast/colour-strength "
                    f"change, and bit(s) {list(np.where(grade > 0.6)[0])} follow it.")
-    if not few and d["border_share"] > 2 * d["border_area"]:
+    drop, bit_drop, worst = _border_drop(d)
+    if not few and d["border_share"] > 2 * d["border_area"] and (drop > 0.03 or bit_drop > 0.2):
         out.append(f"border shortcut: {d['border_share']:.0%} of the change sits in the border "
-                   f"({d['border_area']:.0%} of the area).")
+                   f"({d['border_area']:.0%} of the area), and the decoder needs it: putting the border back "
+                   f"drops accuracy from {d['acc']:.0%} to {d['acc_border_reset']:.0%} "
+                   f"(bit {worst}: -{bit_drop:.0%}).")
     if acc_by_edit:
         v = np.array(list(acc_by_edit.values()))
         if 0.55 < v.mean() < 0.97 and v.max() - v.min() < 0.015:
@@ -119,9 +155,15 @@ def report(d):
     lines = [
         f"PSNR {d['psnr']:.1f} dB | bit accuracy (no edit) {d['acc']:.1%}",
         "accuracy per bit: " + " ".join(f"{v:.0%}" for v in d["acc_per_bit"]),
+        *(["(the change is almost zero, so the shares below describe rounding noise, not a watermark)"]
+          if d["psnr"] > 55 else []),
         f"share of the change that is: flat colour shift {d['flat_share']:.0%} | contrast/colour strength "
         f"{d['contrast_share']:.0%} | coarse blobs {d['coarse_share']:.0%} | border {d['border_share']:.0%} "
         f"(border area {d['border_area']:.0%})",
+        *([f"border test ({d['border_px']} px on every side): accuracy with the border put back to the original "
+           f"{d['acc_border_reset']:.1%} (largest single-bit drop: bit {_border_drop(d)[2]}, "
+           f"-{_border_drop(d)[1]:.0%}) | with only the border change kept {d['acc_border_only']:.1%}"]
+          if "acc_border_reset" in d else []),
         "strongest link of each bit with a colour tint (R/G/B): " +
         " ".join(f"{v:.2f}" for v in np.abs(d["corr_flat"]).max(1)),
         "strongest link of each bit with a contrast change (R/G/B): " +

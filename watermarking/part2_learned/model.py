@@ -79,6 +79,23 @@ class Decoder(nn.Module):
         return self.head(self.pool(self.layers(image)).flatten(1))
 
 
+class Discriminator(nn.Module):
+    """HiDDeN's adversary: guesses whether an image carries a watermark. Training the encoder to fool it
+    makes the change look more like natural image texture. Copied from the MIT reimplementation
+    (ando-khachatryan/HiDDeN, model/discriminator.py): 3 conv blocks of 64 channels at full size,
+    global average pooling, one linear output (a logit: above 0 means "no watermark", HiDDeN's labels)."""
+
+    def __init__(self, ch=64, blocks=3):
+        super().__init__()
+        self.layers = nn.Sequential(conv_block(3, ch), *[conv_block(ch, ch) for _ in range(blocks - 1)],
+                                    nn.AdaptiveAvgPool2d(1))
+        self.head = nn.Linear(ch, 1)
+
+    def forward(self, image):
+        """image: (B,3,H,W) in [0,1]; HiDDeN's networks saw [-1,1], so we rescale here."""
+        return self.head(self.layers(image * 2 - 1).flatten(1))
+
+
 def build_models(cfg: dict):
     """Encoder and decoder from a settings dict (train.py's arguments, or the 'args' saved in a checkpoint).
     Missing keys fall back to the values older checkpoints were trained with."""
