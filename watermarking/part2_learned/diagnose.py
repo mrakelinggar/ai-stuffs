@@ -14,6 +14,7 @@ The red-flag thresholds are rules of thumb from our own failed runs (a collapse 
 a colour-tint shortcut and a colour-grading shortcut), not standard values.
 """
 import argparse
+import math
 from pathlib import Path
 
 import numpy as np
@@ -53,25 +54,34 @@ def diagnose(enc, dec, x, n_bits, seed=1, chunk=16):
     dev = x.device
     bits = torch.randint(0, 2, (len(x), n_bits), generator=torch.Generator().manual_seed(seed)).float()
     h, w = x.shape[-2:]
-    m = torch.zeros(1, 1, h, w)                                  # border mask: the outer e pixels on every side
-    e = max(1, min(16, h // 8, w // 8))
+    # Border mask: the outer e pixels on every side. e scales with the size (8 px at 128, 16 px at 256),
+    # so the border is always ~23% of the image. Until 2026-12-06 it was 16 px at 128 (44% of the image).
+    m = torch.zeros(1, 1, h, w)
+    e = max(1, min(16, h // 16, w // 16))
     m[..., :e, :] = 1; m[..., -e:, :] = 1; m[..., :e] = 1; m[..., -e:] = 1
-    mb = m.to(dev)
-    ys, oks, oks_reset, oks_only = [], [], [], []
+    # Control: a centred square of the same area. Putting back ANY 23% of the change costs some accuracy;
+    # the border only matters if putting it back costs clearly more than putting back the centre.
+    side = min(h, w, max(1, round(math.sqrt(m.mean().item() * h * w))))
+    c = torch.zeros(1, 1, h, w)
+    t, l = (h - side) // 2, (w - side) // 2
+    c[..., t:t + side, l:l + side] = 1
+    mb, cb = m.to(dev), c.to(dev)
+    ys, oks, oks_reset, oks_only, oks_centre = [], [], [], [], []
 
     def read(img, bb):
         return ((dec(img).float() > 0).float() == bb).float().cpu()
 
     for i in range(0, len(x), chunk):
         xb, bb = x[i:i + chunk], bits[i:i + chunk].to(dev)
-        yb = (enc(xb, bb).float() * 255).round() / 255             # saved as an 8-bit image
+        yb = (enc(xb, bb).float().clamp(0, 1) * 255).round() / 255   # saved as an 8-bit image
         oks.append(read(yb, bb))
         oks_reset.append(read(yb * (1 - mb) + xb.float() * mb, bb))   # border put back to the original
         oks_only.append(read(xb.float() * (1 - mb) + yb * mb, bb))    # only the border change kept
+        oks_centre.append(read(yb * (1 - cb) + xb.float() * cb, bb))  # control: the centre put back
         ys.append(yb.cpu())
     enc.train(was_training[0]), dec.train(was_training[1])
     y, ok, x = torch.cat(ys), torch.cat(oks), x.float().cpu()
-    ok_reset, ok_only = torch.cat(oks_reset), torch.cat(oks_only)
+    ok_reset, ok_only, ok_centre = torch.cat(oks_reset), torch.cat(oks_only), torch.cat(oks_centre)
     r = y - x
     energy = (r ** 2).sum().item() or 1e-12
     flat = r.mean(dim=(2, 3))                                    # flat colour shift per image and channel
@@ -94,17 +104,24 @@ def diagnose(enc, dec, x, n_bits, seed=1, chunk=16):
         "acc_border_reset": ok_reset.mean().item(),             # does the decoder need the border?
         "acc_per_bit_border_reset": ok_reset.mean(0).numpy(),
         "acc_border_only": ok_only.mean().item(),               # can the border alone carry the bits?
+        "acc_centre_reset": ok_centre.mean().item(),            # control: same area, in the middle
+        "acc_per_bit_centre_reset": ok_centre.mean(0).numpy(),
         "corr_flat": _corr(b_np, flat.cpu().numpy()),             # bits x (R, G, B)
         "corr_contrast": _corr(b_np, gain.cpu().numpy()),
     }
 
 
 def _border_drop(d):
-    """Accuracy lost when the border is put back to the original: overall, largest single bit, which bit."""
+    """Accuracy lost when the border is put back to the original: overall, largest single bit, which bit.
+    When the centre control was measured, both numbers are net of it (border drop minus centre drop)."""
     if "acc_border_reset" not in d:
         return 0.0, 0.0, None
     per = d["acc_per_bit"] - d["acc_per_bit_border_reset"]
-    return d["acc"] - d["acc_border_reset"], float(per.max()), int(per.argmax())
+    drop = d["acc"] - d["acc_border_reset"]
+    if "acc_centre_reset" in d:
+        per = per - (d["acc_per_bit"] - d["acc_per_bit_centre_reset"])
+        drop -= d["acc"] - d["acc_centre_reset"]
+    return drop, float(per.max()), int(per.argmax())
 
 
 def red_flags(d, acc_by_edit=None):
@@ -128,12 +145,14 @@ def red_flags(d, acc_by_edit=None):
     if not few and d["contrast_share"] > 0.25 and (grade > 0.6).any():
         out.append(f"colour-grading shortcut: {d['contrast_share']:.0%} of the change is a contrast/colour-strength "
                    f"change, and bit(s) {list(np.where(grade > 0.6)[0])} follow it.")
+    # Judged on what the decoder needs (the causal test against the centre control), not on where the
+    # change sits: the old "share > 2 x area" condition could never fire at 128 px and hid hidden128's shortcut.
     drop, bit_drop, worst = _border_drop(d)
-    if not few and d["border_share"] > 2 * d["border_area"] and (drop > 0.03 or bit_drop > 0.2):
-        out.append(f"border shortcut: {d['border_share']:.0%} of the change sits in the border "
-                   f"({d['border_area']:.0%} of the area), and the decoder needs it: putting the border back "
-                   f"drops accuracy from {d['acc']:.0%} to {d['acc_border_reset']:.0%} "
-                   f"(bit {worst}: -{bit_drop:.0%}).")
+    if not few and (drop > 0.03 or bit_drop > 0.2):
+        ctrl = f", vs {d['acc_centre_reset']:.0%} with the centre put back" if "acc_centre_reset" in d else ""
+        out.append(f"border shortcut: the decoder needs the border: putting it back drops accuracy from "
+                   f"{d['acc']:.0%} to {d['acc_border_reset']:.0%}{ctrl} (bit {worst}: -{bit_drop:.0%} more). "
+                   f"{d['border_share']:.0%} of the change sits there ({d['border_area']:.0%} of the area).")
     if acc_by_edit:
         v = np.array(list(acc_by_edit.values()))
         if 0.55 < v.mean() < 0.97 and v.max() - v.min() < 0.015:
@@ -162,7 +181,9 @@ def report(d):
         f"(border area {d['border_area']:.0%})",
         *([f"border test ({d['border_px']} px on every side): accuracy with the border put back to the original "
            f"{d['acc_border_reset']:.1%} (largest single-bit drop: bit {_border_drop(d)[2]}, "
-           f"-{_border_drop(d)[1]:.0%}) | with only the border change kept {d['acc_border_only']:.1%}"]
+           f"-{_border_drop(d)[1]:.0%} beyond the centre control) | with only the border change kept "
+           f"{d['acc_border_only']:.1%}" + (f" | control, centre put back {d['acc_centre_reset']:.1%}"
+                                            if "acc_centre_reset" in d else "")]
           if "acc_border_reset" in d else []),
         "strongest link of each bit with a colour tint (R/G/B): " +
         " ".join(f"{v:.2f}" for v in np.abs(d["corr_flat"]).max(1)),

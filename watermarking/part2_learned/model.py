@@ -22,29 +22,47 @@ from PIL import Image
 N_BITS = 32
 
 
-def conv_block(c_in, c_out, stride=1):
-    """3x3 convolution -> batch normalisation -> ReLU: the basic building block of both networks."""
-    return nn.Sequential(nn.Conv2d(c_in, c_out, 3, stride, padding=1),
+def conv_block(c_in, c_out, stride=1, pad="zeros"):
+    """3x3 convolution -> batch normalisation -> ReLU: the basic building block of both networks.
+
+    pad: how the convolution fills in pixels beyond the edge. "zeros" (PyTorch's and HiDDeN's default)
+    makes the edge easy to recognise, and our runs learned to hide bits there (the border shortcut).
+    "reflect" mirrors the image at the edge, so the edge looks like more image."""
+    return nn.Sequential(nn.Conv2d(c_in, c_out, 3, stride, padding=1, padding_mode=pad),
                          nn.BatchNorm2d(c_out), nn.ReLU(inplace=True))
 
 
 class Encoder(nn.Module):
-    def __init__(self, n_bits=N_BITS, ch=64, strength=0.1, bound=True, flat_free=True):
+    def __init__(self, n_bits=N_BITS, ch=64, strength=0.1, bound=True, flat_free=True, out="residual",
+                 pix_range="01", msg_in="pm1", pad="zeros"):
+        """out: "residual" adds the network's output to the image as a change (ours); "direct" uses the
+        output as the watermarked image itself (HiDDeN). pix_range: what the network sees, "01" (ours) or
+        "sym" = [-1, 1] (HiDDeN). msg_in: the message fed in as -1/+1 ("pm1", ours) or 0/1 ("01", HiDDeN).
+        Inputs and outputs of forward() are always 0-1 images; the range only changes the inside."""
         super().__init__()
         self.strength = strength                           # largest change allowed per pixel (0-1 scale)
         self.bound = bound                                 # False: HiDDeN-style, no limit on the change
         self.flat_free = flat_free                         # remove the flat colour shift (see forward)
-        self.features = nn.Sequential(conv_block(3, ch), conv_block(ch, ch), conv_block(ch, ch), conv_block(ch, ch))
-        self.mix = conv_block(ch + n_bits + 3, ch)       # image features + message + the image itself
-        self.out = nn.Conv2d(ch, 3, 1)                     # 1x1 conv down to an RGB change ("residual")
+        self.out_mode, self.pix_range, self.msg_in = out, pix_range, msg_in
+        self.features = nn.Sequential(*[conv_block(3 if i == 0 else ch, ch, pad=pad) for i in range(4)])
+        self.mix = conv_block(ch + n_bits + 3, ch, pad=pad)   # image features + message + the image itself
+        self.out = nn.Conv2d(ch, 3, 1)                     # 1x1 conv down to RGB
 
     def forward(self, image, bits):
         """image: (B,3,H,W) in [0,1]; bits: (B,32) of 0/1. Returns the watermarked image."""
         b, _, h, w = image.shape
+        sym = self.pix_range == "sym"
+        img_in = image * 2 - 1 if sym else image
         # Copy the message onto every pixel position, so it works at any image size.
-        msg = (bits * 2 - 1).view(b, -1, 1, 1).expand(-1, -1, h, w)
-        x = self.mix(torch.cat([self.features(image), msg, image], dim=1))
+        m = bits * 2 - 1 if self.msg_in == "pm1" else bits
+        msg = m.view(b, -1, 1, 1).expand(-1, -1, h, w)
+        x = self.mix(torch.cat([self.features(img_in), msg, img_in], dim=1))
         r = self.out(x)
+        if self.out_mode == "direct":
+            # HiDDeN: the output IS the watermarked image (in the network's range), with no clipping.
+            return (r + 1) / 2 if sym else r
+        if sym:
+            r = r / 2                                      # a change on the [-1, 1] scale, back to 0-1
         if self.bound:
             # tanh keeps each change within +-strength. Caveat: where the change hits the limit, tanh is
             # flat, so those pixels stop giving any learning signal.
@@ -61,21 +79,28 @@ class Encoder(nn.Module):
 
 
 class Decoder(nn.Module):
-    def __init__(self, n_bits=N_BITS, ch=64, full_res=False):
+    def __init__(self, n_bits=N_BITS, ch=64, full_res=False, last="conv", pix_range="01", pad="zeros"):
+        """last: the layer that makes one map per bit: a plain convolution ("conv", ours) or HiDDeN's
+        convolution + batch norm + ReLU ("cbr"). pix_range: "01" or "sym" ([-1, 1], HiDDeN)."""
         super().__init__()
+        self.pix_range = pix_range
         # full_res=True is HiDDeN's decoder: every layer keeps the full image size (stride 1), so fine
         # patterns are still there when the network decides. The default halves the size three times
         # (stride 2): 4-6x faster, but it averages away detail early.
         s = 1 if full_res else 2
+        final = (conv_block(ch, n_bits, pad=pad) if last == "cbr"
+                 else nn.Conv2d(ch, n_bits, 3, padding=1, padding_mode=pad))
         self.layers = nn.Sequential(
-            conv_block(3, ch), conv_block(ch, ch, stride=s), conv_block(ch, ch),
-            conv_block(ch, ch, stride=s), conv_block(ch, ch), conv_block(ch, ch, stride=s),
-            conv_block(ch, ch), nn.Conv2d(ch, n_bits, 3, padding=1))
+            conv_block(3, ch, pad=pad), conv_block(ch, ch, stride=s, pad=pad), conv_block(ch, ch, pad=pad),
+            conv_block(ch, ch, stride=s, pad=pad), conv_block(ch, ch, pad=pad), conv_block(ch, ch, stride=s, pad=pad),
+            conv_block(ch, ch, pad=pad), final)
         self.pool = nn.AdaptiveAvgPool2d(1)                # global average pooling: any size -> 1x1
         self.head = nn.Linear(n_bits, n_bits)
 
     def forward(self, image):
         """Returns (B,32) scores; a score above 0 means the bit is read as 1."""
+        if self.pix_range == "sym":
+            image = image * 2 - 1
         return self.head(self.pool(self.layers(image)).flatten(1))
 
 
@@ -85,9 +110,9 @@ class Discriminator(nn.Module):
     (ando-khachatryan/HiDDeN, model/discriminator.py): 3 conv blocks of 64 channels at full size,
     global average pooling, one linear output (a logit: above 0 means "no watermark", HiDDeN's labels)."""
 
-    def __init__(self, ch=64, blocks=3):
+    def __init__(self, ch=64, blocks=3, pad="zeros"):
         super().__init__()
-        self.layers = nn.Sequential(conv_block(3, ch), *[conv_block(ch, ch) for _ in range(blocks - 1)],
+        self.layers = nn.Sequential(conv_block(3, ch, pad=pad), *[conv_block(ch, ch, pad=pad) for _ in range(blocks - 1)],
                                     nn.AdaptiveAvgPool2d(1))
         self.head = nn.Linear(ch, 1)
 
@@ -100,9 +125,22 @@ def build_models(cfg: dict):
     """Encoder and decoder from a settings dict (train.py's arguments, or the 'args' saved in a checkpoint).
     Missing keys fall back to the values older checkpoints were trained with."""
     n_bits, ch = cfg.get("bits", N_BITS), cfg.get("ch", 32)
-    enc = Encoder(n_bits=n_bits, ch=ch, bound=cfg.get("bound", True), flat_free=cfg.get("flat_free", True))
-    dec = Decoder(n_bits=n_bits, ch=cfg.get("dec_ch") or ch, full_res=cfg.get("dec_full_res", False))
+    pad, rng = cfg.get("pad", "zeros"), cfg.get("pix_range", "01")
+    enc = Encoder(n_bits=n_bits, ch=ch, bound=cfg.get("bound", True), flat_free=cfg.get("flat_free", True),
+                  out=cfg.get("enc_out", "residual"), pix_range=rng, msg_in=cfg.get("msg_in", "pm1"), pad=pad)
+    dec = Decoder(n_bits=n_bits, ch=cfg.get("dec_ch") or ch, full_res=cfg.get("dec_full_res", False),
+                  last=cfg.get("dec_last", "conv"), pix_range=rng, pad=pad)
     return enc, dec
+
+
+def random_trim(x, most):
+    """Cut a random 0..most pixels off each side (no resizing): the decoder then never knows where the
+    encoder's edge was, so hiding bits in the border stops paying off. Same cut for the whole batch."""
+    if most <= 0:
+        return x
+    t, b, l, r = (random.randint(0, most) for _ in range(4))
+    h, w = x.shape[-2:]
+    return x[..., t:h - b, l:w - r]
 
 
 def message_loss(scores, bits, kind="bce"):

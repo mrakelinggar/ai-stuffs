@@ -49,6 +49,9 @@ def test_hidden_recipe_settings():
     assert (a.msg_loss, a.lr_schedule, a.img_gate) == ("mse", "constant", 0)
     assert a.img_weight == a.img_weight_start == pytest.approx(0.0028)
     assert a.adv_weight == pytest.approx(1e-3)                  # HiDDeN's discriminator weight
+    # Added 2026-12-06 from HiDDeN's model code: direct output, [-1, 1], 0/1 message, conv+BN+ReLU last, fp32.
+    assert (a.enc_out, a.pix_range, a.msg_in, a.dec_last, a.amp) == ("direct", "sym", "01", "cbr", False)
+    assert (a.pad, a.shift) == ("zeros", 0)                      # border fixes are ours: never part of the recipe
 
 
 def test_explicit_flags_beat_the_recipe():
@@ -367,3 +370,79 @@ def test_old_checkpoints_resume_without_a_discriminator(tmp_path):
     assert torch.load(ckpt / "old_last.pt", weights_only=False)["step"] == 4
     with pytest.raises(SystemExit):
         main(common + ["--steps", "6", "--adv-weight", "0.001"])
+
+
+# ---------------------------------------------------------------- HiDDeN-exact options and border fixes (2026-12-06)
+HIDDEN_CFG = {"bits": 8, "ch": 8, "bound": False, "flat_free": False, "enc_out": "direct", "pix_range": "sym",
+              "msg_in": "01", "dec_last": "cbr", "dec_full_res": True}
+
+
+@pytest.mark.parametrize("pad", ["zeros", "reflect"])
+def test_hidden_exact_networks_run_at_any_size(pad):
+    enc, dec = build_models(HIDDEN_CFG | {"pad": pad})
+    for hw in (32, 40):
+        x = photos(2, size=hw)
+        y = enc(x, torch.randint(0, 2, (2, 8)).float())
+        assert y.shape == x.shape and dec(y).shape == (2, 8)
+
+
+def test_hidden_exact_pair_can_learn_on_one_tiny_batch():
+    """Same overfit check as above, with every HiDDeN-exact option and the border fix switched on."""
+    torch.manual_seed(0)
+    enc, dec = build_models({**HIDDEN_CFG, "bits": 4, "ch": 16, "pad": "reflect"})
+    opt = torch.optim.Adam([*enc.parameters(), *dec.parameters()], lr=1e-3)
+    x = photos(8)
+    for _ in range(300):
+        bits = torch.randint(0, 2, (8, 4)).float()
+        loss = message_loss(dec(enc(x, bits)), bits, "mse")
+        opt.zero_grad(); loss.backward(); opt.step()
+    enc.eval(), dec.eval()
+    with torch.no_grad():
+        bits = torch.randint(0, 2, (64, 4)).float()
+        acc = ((dec(enc(x.repeat(8, 1, 1, 1), bits)) > 0).float() == bits).float().mean().item()
+    assert acc > 0.7, acc
+
+
+def test_random_trim_cuts_up_to_n_pixels_per_side():
+    from part2_learned.model import random_trim
+    x = torch.rand(2, 3, 64, 64)
+    assert random_trim(x, 0) is x
+    sizes = {random_trim(x, 8).shape[-2:] for _ in range(50)}
+    assert all(48 <= h <= 64 and 48 <= w <= 64 for h, w in sizes) and len(sizes) > 1
+
+
+def test_border_flag_fires_at_128_px():
+    """hidden128 (2026-12-06): the old rule needed border share > 2 x area, impossible with a 44% border."""
+    x = photos(32, size=128)
+    d = diagnose(BorderEncoder(), BorderDecoder(8), x, n_bits=8)
+    assert d["border_px"] == 8 and 0.2 < d["border_area"] < 0.25
+    assert any(f.startswith("border shortcut") for f in red_flags(d))
+
+
+def test_border_flag_ignores_a_decoder_that_reads_everywhere():
+    """A decoder that reads the whole image loses about as much from the centre as from the border: no flag."""
+    class Everywhere(torch.nn.Module):
+        def forward(self, x, bits):
+            return (x + 0.05 * (bits[:, :3] * 2 - 1)[..., None, None]).clamp(0, 1)
+
+    class ReadMean(torch.nn.Module):
+        def forward(self, y):
+            ref = torch.tensor([0.45, 0.42, 0.38])
+            return torch.cat([y.mean(dim=(2, 3)) - ref, torch.zeros(len(y), 5)], dim=1)
+
+    d = diagnose(Everywhere(), ReadMean(), photos(32, size=128), n_bits=8)
+    assert not any(f.startswith("border shortcut") for f in red_flags(d))
+
+
+def test_training_stops_on_a_border_shortcut(tmp_path, monkeypatch):
+    import part2_learned.train as train
+    monkeypatch.setattr(train, "red_flags", lambda d, acc=None: ["border shortcut: fake"])
+    images, ckpt = tmp_path / "images", tmp_path / "ckpt"
+    images.mkdir()
+    _fake_dataset(images)
+    common = ["--name", "brd", "--crop", "64", "--ch", "8", "--batch", "4", "--bits", "8", "--workers", "0",
+              "--val-every", "1", "--images", str(images), "--ckpt-dir", str(ckpt), "--no-amp", "--no-noise",
+              "--lr-schedule", "constant", "--steps", "10", "--pad", "reflect", "--shift", "4"]
+    train.main(common)
+    ck = torch.load(ckpt / "brd_last.pt", weights_only=False)
+    assert ck["step"] == 3 and ck["border_run"] == 3              # stopped at the 3rd flagged check, resume point saved

@@ -41,7 +41,7 @@ from part2_learned.data import IMAGES, Crops, ResumableSampler
 from part2_learned.diagnose import diagnose, red_flags
 from part2_learned.version import code_version, describe
 from part2_learned.model import (N_BITS, Discriminator, build_models, crop_and_back, gaussian_blur, jpeg, message_loss, noise_layer,
-                                 resize_and_back, rotate)
+                                 random_trim, resize_and_back, rotate)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -56,9 +56,11 @@ VAL_EDITS = {
     "rot5": lambda x: rotate(x, 5),
 }
 # Settings that define the model or the data order; they must match when resuming.
-FIXED_ON_RESUME = ["ch", "dec_ch", "dec_full_res", "bound", "flat_free", "msg_loss", "lr_schedule", "bits", "crop", "batch", "seed", "steps", "no_noise", "adv_weight"]
+FIXED_ON_RESUME = ["ch", "dec_ch", "dec_full_res", "bound", "flat_free", "msg_loss", "lr_schedule", "bits", "crop", "batch", "seed", "steps", "no_noise", "adv_weight",
+                   "enc_out", "pix_range", "msg_in", "dec_last", "pad", "shift"]
 # What a setting was before it existed, for checkpoints saved by older code.
-OLD_DEFAULTS = {"adv_weight": 0.0}
+OLD_DEFAULTS = {"adv_weight": 0.0, "enc_out": "residual", "pix_range": "01", "msg_in": "pm1", "dec_last": "conv",
+                "pad": "zeros", "shift": 0}
 
 
 def device():
@@ -84,7 +86,7 @@ def validate(enc, dec, batches, dev, n_bits):
         x = x.to(dev)
         bits = torch.randint(0, 2, (x.shape[0], n_bits), generator=g).float().to(dev)
         y = enc(x, bits)
-        y = (y * 255).round() / 255                         # saved as an 8-bit image
+        y = (y.clamp(0, 1) * 255).round() / 255             # saved as an 8-bit image
         p += psnr(x, y) * len(x); n += len(x)
         for k, edit in VAL_EDITS.items():
             acc[k] += ((dec(edit(y)) > 0).float() == bits).float().mean().item() * len(x)
@@ -157,15 +159,35 @@ def parse_args(argv=None):
                     help="cosine: the learning rate falls to 0 by --steps (bad for short test runs)")
     ap.add_argument("--adv-weight", type=float, default=0.0,
                     help="weight of the discriminator (adversarial) loss; 0 = no discriminator (HiDDeN: 0.001)")
+    ap.add_argument("--enc-out", choices=["residual", "direct"], default="residual",
+                    help="encoder output: a change added to the image (ours) or the image itself (HiDDeN)")
+    ap.add_argument("--pix-range", choices=["01", "sym"], default="01",
+                    help="pixel range inside the networks: 0-1 (ours) or -1..1 (sym, HiDDeN)")
+    ap.add_argument("--msg-in", choices=["pm1", "01"], default="pm1",
+                    help="message fed to the encoder as -1/+1 (ours) or 0/1 (HiDDeN)")
+    ap.add_argument("--dec-last", choices=["conv", "cbr"], default="conv",
+                    help="decoder's last layer: plain conv (ours) or conv + batch norm + ReLU (HiDDeN)")
+    # Border fixes (not HiDDeN): our runs hid bits in the image border (2026-11-24 and 2026-12-06).
+    ap.add_argument("--pad", choices=["zeros", "reflect"], default="zeros",
+                    help="convolution padding; reflect hides where the edge is")
+    ap.add_argument("--shift", type=int, default=0,
+                    help="cut a random 0..N px off each side before the decoder (training only), so the "
+                         "border can't carry bits; 0 = off")
+    ap.add_argument("--stop-on-border", type=int, default=3,
+                    help="stop training when the border-shortcut flag shows at this many checks in a row; 0 = never")
     ap.add_argument("--recipe", choices=["ours", "hidden"], default="ours",
                     help="hidden: start from HiDDeN's settings (any flag given explicitly still wins)")
     # HiDDeN's settings (paper + the MIT PyTorch reimplementation ando-khachatryan/HiDDeN):
     # 64 channels, full-resolution decoder, unlimited change, MSE message loss, image weight 0.7 on
     # images scaled to [-1, 1] (= 2.8 x MSE on our 0-1 scale = 0.0028 x our x1000 factor), no ramp,
     # Adam at 1e-3 without a schedule, and a discriminator at weight 0.001 (main.py: adversarial_loss=1e-3).
+    # Added 2026-12-06 after reading their model code: the encoder's output is the image itself (no
+    # residual, no clipping), the networks see [-1, 1], the message goes in as 0/1, the decoder's last
+    # layer is conv + BN + ReLU, and training is full precision (no mixed precision).
     # They trained without noise for the reference model.
     HIDDEN = dict(ch=64, dec_full_res=True, bound=False, flat_free=False, msg_loss="mse",
-                  img_weight=0.0028, img_weight_start=0.0028, img_gate=0, lr_schedule="constant", adv_weight=1e-3)
+                  img_weight=0.0028, img_weight_start=0.0028, img_gate=0, lr_schedule="constant", adv_weight=1e-3,
+                  enc_out="direct", pix_range="sym", msg_in="01", dec_last="cbr", amp=False)
     first, _ = ap.parse_known_args(argv)
     if first.recipe == "hidden":
         ap.set_defaults(**HIDDEN)
@@ -194,7 +216,7 @@ def main(argv=None):
              else torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.0))
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     # HiDDeN's discriminator, with its own Adam (their code: default settings, i.e. lr 1e-3) and loss scaler.
-    disc = Discriminator().to(dev) if args.adv_weight > 0 else None
+    disc = Discriminator(pad=args.pad).to(dev) if args.adv_weight > 0 else None
     opt_d = torch.optim.Adam(disc.parameters(), lr=1e-3) if disc else None
     scaler_d = torch.amp.GradScaler("cuda", enabled=use_amp)
     d_loss = adv_loss = torch.zeros(())
@@ -204,6 +226,7 @@ def main(argv=None):
     best = {"score": -1.0, "step": None}                # best validation check so far
     gate_step = 0 if args.img_gate <= 0 else None       # step when phase 2 started (None: still in phase 1)
     train_acc = 0.5                                      # running average of the training bit accuracy
+    border_run = 0                                       # validation checks in a row with the border flag
     resuming = last_path.exists() and not args.fresh
     if resuming:
         ck = torch.load(last_path, map_location=dev, weights_only=False)
@@ -230,6 +253,7 @@ def main(argv=None):
             print(f"  note: the code changed since this run's last save ({old or 'not recorded'} -> "
                   f"{version['hash']}); results after this point come from the new code.", flush=True)
         gate_step, train_acc = ck.get("gate_step", gate_step), ck.get("train_acc", train_acc)
+        border_run = ck.get("border_run", 0)
         print(f"resuming '{args.name}' at step {step:,} (epoch {epoch}, batch {batch_in_epoch}); "
               f"best so far: {best['score']:.3f} at step {best['step']}")
 
@@ -254,7 +278,7 @@ def main(argv=None):
                      "disc": disc.state_dict() if disc else None, "opt_d": opt_d.state_dict() if disc else None,
                      "scaler_d": scaler_d.state_dict() if disc else None,
                      "step": step, "epoch": epoch, "batch_in_epoch": batch_in_epoch, "best": best,
-                     "gate_step": gate_step, "train_acc": train_acc,
+                     "gate_step": gate_step, "train_acc": train_acc, "border_run": border_run,
                      "elapsed": elapsed + time.time() - t0, "code": version, "args": vars(args) | {"ckpt_dir": str(args.ckpt_dir),
                                                                                     "images": str(args.images)}},
                     last_path)
@@ -271,7 +295,7 @@ def main(argv=None):
             noisy = phase2 and not args.no_noise and step - gate_step >= args.warmup
             with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                 y = enc(x, bits)
-                scores = dec(noise_layer(y, enabled=noisy))
+                scores = dec(random_trim(noise_layer(y, enabled=noisy), args.shift))
                 msg_loss = message_loss(scores, bits, args.msg_loss)
                 img_loss = F.mse_loss(y.float(), x)
             if phase2:
@@ -315,8 +339,10 @@ def main(argv=None):
                 print(f"step {step:>6} | epoch {epoch} | w {w:6.4g} | train {100 * train_acc:3.0f}% | PSNR {p:5.1f} dB | " +
                       " ".join(f"{k} {100 * v:3.0f}%" for k, v in acc.items()) + (f" | disc {d_loss.item():.2f} adv {adv_loss.item():.2f}" if disc else "")
                       + f" | {secs / 60:.1f} min", flush=True)
-                for line in red_flags(diagnose(enc, dec, val[0].to(dev), args.bits), acc):
+                flags = red_flags(diagnose(enc, dec, val[0].to(dev), args.bits), acc)
+                for line in flags:
                     print("  WARNING: " + line, flush=True)
+                border_run = border_run + 1 if any(f.startswith("border shortcut") for f in flags) else 0
                 weights = {"encoder": enc.state_dict(), "decoder": dec.state_dict(), "step": step, "code": version,
                            "val_psnr": p, "val_acc": acc,
                            "args": vars(args) | {"ckpt_dir": str(args.ckpt_dir), "images": str(args.images)}}
@@ -326,8 +352,14 @@ def main(argv=None):
                     best = {"score": score, "step": step}
                     save_atomic(weights, args.ckpt_dir / f"{args.name}_best.pt")
                     print(f"  new best: {score:.3f} average bit accuracy at {p:.1f} dB", flush=True)
-            if step % args.ckpt_every == 0 or step == args.steps:
+            stop = args.stop_on_border > 0 and border_run >= args.stop_on_border
+            if step % args.ckpt_every == 0 or step == args.steps or stop:
                 checkpoint()
+            if stop:
+                print(f"STOPPED: border shortcut flagged at {border_run} checks in a row (step {step:,}). "
+                      f"The decoder reads the bits from the image border; more steps won't fix that.", flush=True)
+                log_file.close()
+                return
             if step >= args.steps:
                 break
         else:                                              # finished the epoch without hitting --steps

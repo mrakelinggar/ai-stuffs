@@ -20,7 +20,8 @@ from part2_learned.model import build_models
 from part2_learned.version import describe
 
 KEY_SETTINGS = ["recipe", "bits", "crop", "batch", "ch", "dec_ch", "dec_full_res", "bound", "flat_free",
-                "msg_loss", "img_weight", "img_weight_start", "img_gate", "no_noise", "lr", "lr_schedule", "steps"]
+                "msg_loss", "img_weight", "img_weight_start", "img_gate", "no_noise", "lr", "lr_schedule", "steps",
+                "adv_weight", "enc_out", "pix_range", "msg_in", "dec_last", "pad", "shift", "amp"]
 
 
 def _rows(log_path):
