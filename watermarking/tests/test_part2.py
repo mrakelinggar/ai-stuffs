@@ -446,3 +446,116 @@ def test_training_stops_on_a_border_shortcut(tmp_path, monkeypatch):
     train.main(common)
     ck = torch.load(ckpt / "brd_last.pt", weights_only=False)
     assert ck["step"] == 3 and ck["border_run"] == 3              # stopped at the 3rd flagged check, resume point saved
+
+
+def test_training_stops_once_the_target_holds(tmp_path, monkeypatch):
+    import part2_learned.train as train
+    monkeypatch.setattr(train, "red_flags", lambda d, acc=None: [])
+    accs = iter([0.95, 0.80, 0.91, 0.92, 0.99, 0.99])           # no-edit accuracy at checks 1..6
+    monkeypatch.setattr(train, "validate",
+                        lambda enc, dec, val, dev, bits: (30.0, {k: (next(accs) if k == "none" else 0.5) for k in train.VAL_EDITS}))
+    images, ckpt = tmp_path / "images", tmp_path / "ckpt"
+    images.mkdir()
+    _fake_dataset(images)
+    common = ["--name", "tgt", "--crop", "64", "--ch", "8", "--batch", "4", "--bits", "8", "--workers", "0",
+              "--val-every", "1", "--images", str(images), "--ckpt-dir", str(ckpt), "--no-amp", "--no-noise",
+              "--lr-schedule", "constant", "--steps", "10", "--target-acc", "0.9", "--target-checks", "2"]
+    train.main(common)
+    ck = torch.load(ckpt / "tgt_last.pt", weights_only=False)
+    assert ck["step"] == 4 and ck["target_run"] == 2              # 95, (80 resets), 91, 92 -> stop at check 4
+    # the target applies to every listed edit: with "all", the 50% edits never let it stop
+    accs2 = iter([0.99] * 10)
+    monkeypatch.setattr(train, "validate",
+                        lambda enc, dec, val, dev, bits: (30.0, {k: (next(accs2) if k == "none" else 0.5) for k in train.VAL_EDITS}))
+    train.main(common[:1] + ["tgt_all"] + common[2:-4] + ["--target-edits", "all", "--target-checks", "2", "--target-acc", "0.9"])
+    assert torch.load(ckpt / "tgt_all_last.pt", weights_only=False)["step"] == 10
+
+
+def test_per_edit_targets_need_every_edit_at_its_own_value(tmp_path, monkeypatch):
+    import part2_learned.train as train
+    monkeypatch.setattr(train, "red_flags", lambda d, acc=None: [])
+    # (none, jpeg50) at checks 1..5; other edits 0.5. Target: none >= 0.9 and jpeg50 >= 0.65, 2 in a row.
+    seq = iter([(0.95, 0.60), (0.95, 0.70), (0.85, 0.70), (0.92, 0.66), (0.91, 0.65), (0.99, 0.99)] + [(0.5, 0.5)] * 10)
+
+    def fake_validate(enc, dec, val, dev, bits):
+        n, j = next(seq)
+        return 30.0, {k: {"none": n, "jpeg50": j}.get(k, 0.5) for k in train.VAL_EDITS}
+
+    monkeypatch.setattr(train, "validate", fake_validate)
+    images, ckpt = tmp_path / "images", tmp_path / "ckpt"
+    images.mkdir()
+    _fake_dataset(images)
+    train.main(["--name", "pe", "--crop", "64", "--ch", "8", "--batch", "4", "--bits", "8", "--workers", "0",
+                "--val-every", "1", "--images", str(images), "--ckpt-dir", str(ckpt), "--no-amp", "--no-noise",
+                "--lr-schedule", "constant", "--steps", "10", "--target", "none:0.9,jpeg50:0.65"])
+    ck = torch.load(ckpt / "pe_last.pt", weights_only=False)
+    assert ck["step"] == 5 and ck["target_run"] == 2              # check 3 fails on none, checks 4-5 pass both
+
+
+def test_hidden_dct_round_trip_and_jpeg_mask_removes_fine_detail():
+    from part2_learned.model import _dct_blocks, hidden_jpeg_mask
+    x = torch.rand(2, 3, 64, 64)
+    assert torch.allclose(_dct_blocks(x, torch.ones(1, 3, 8, 8)), x, atol=1e-5)     # keep everything = no change
+    smooth = torch.linspace(0, 1, 64).view(1, 1, 1, 64).expand(1, 3, 64, 64).contiguous() * 0.5 + 0.25
+    checker = (((torch.arange(64).view(-1, 1) + torch.arange(64)) % 2).float() - 0.5).expand(1, 3, 64, 64) * 0.1  # zero mean
+    out = hidden_jpeg_mask(smooth + checker)
+    assert (out - smooth).abs().mean() < 0.2 * checker.abs().mean()               # 1-px checkerboard mostly gone
+    assert (hidden_jpeg_mask(smooth) - smooth).abs().mean() < 0.01                # smooth ramp kept
+
+
+@pytest.mark.parametrize("name", ["identity", "dropout0.3", "dropout0.7", "cropout0.3", "cropout0.7", "crop0.3",
+                                  "crop0.7", "blur2", "blur4", "jpeg_drop", "jpeg_mask"])
+def test_every_hidden_noise_passes_a_gradient(name):
+    from part2_learned.model import HIDDEN_NOISES
+    y = torch.rand(4, 3, 128, 128, requires_grad=True)
+    cover = torch.rand(4, 3, 128, 128)
+    out = HIDDEN_NOISES[name](y, cover)
+    out.sum().backward()
+    assert y.grad is not None and y.grad.abs().sum() > 0                       # differentiable: no straight-through
+    if name.startswith("crop0"):
+        p = float(name[4:])
+        assert abs(out.shape[-1] * out.shape[-2] / 128 ** 2 - p) < 0.03        # Crop keeps a share p of the area
+    else:
+        assert out.shape == y.shape
+
+
+def test_hidden_dropout_and_cropout_keep_share_p_of_the_watermarked_image():
+    from part2_learned.model import hidden_cropout, hidden_dropout
+    y, cover = torch.ones(8, 3, 128, 128), torch.zeros(8, 3, 128, 128)
+    for p in (0.3, 0.7):
+        assert abs(hidden_dropout(y, cover, p).mean().item() - p) < 0.01
+        assert abs(hidden_cropout(y, cover, p).mean().item() - p) < 0.02
+
+
+def test_training_runs_with_hiddens_noise_set_and_old_checkpoints_mean_ours(tmp_path):
+    import part2_learned.train as train
+    images, ckpt = tmp_path / "images", tmp_path / "ckpt"
+    images.mkdir()
+    _fake_dataset(images)
+    common = ["--name", "hn", "--recipe", "hidden", "--crop", "64", "--ch", "8", "--batch", "4", "--bits", "8",
+              "--workers", "0", "--val-every", "5", "--images", str(images), "--ckpt-dir", str(ckpt),
+              "--warmup", "0", "--steps", "6", "--pad", "reflect", "--shift", "4", "--noise-set", "hidden"]
+    train.main(common)
+    ck = torch.load(ckpt / "hn_last.pt", weights_only=False)
+    assert ck["step"] == 6 and ck["args"]["noise_set"] == "hidden"
+    del ck["args"]["noise_set"]                                                 # a checkpoint saved before the flag
+    torch.save(ck, ckpt / "hn_last.pt")
+    with pytest.raises(SystemExit, match="noise_set"):                          # ...counts as "ours": no silent switch
+        train.main(common)
+
+
+# ---------------------------------------------------------------- scorecard
+def test_scorecard_counts_bits_per_edit_and_per_bit():
+    """Accounting check with fake models: the 'decoder' returns the bits the 'encoder' was given, except
+    bit 0, which it always gets wrong. Every edit must then score 29/30 and bit 0 must score 0%."""
+    from part2_learned.scorecard import score_run
+    from common.attacks import EDITS
+    seen = []
+    enc = lambda x, b: (seen.append(b), x)[1]                       # no change to the image
+    dec = lambda y: torch.cat([-(seen[-1][:, :1] * 2 - 1), seen[-1][:, 1:] * 2 - 1], 1)
+    batches = [photos(4)[..., :64, :64], photos(4)[..., :64, :64]]
+    r = score_run(enc, dec, batches, 30, torch.device("cpu"))
+    assert r["n"] == 8 and set(r["accuracy"]) == set(EDITS)
+    assert all(v == pytest.approx(29 / 30) for v in r["accuracy"].values())
+    assert r["per_bit"][0] == 0 and (r["per_bit"][1:] == 1).all()
+    assert r["psnr"] > 100                                          # unchanged image: no difference

@@ -215,8 +215,109 @@ NOISES = {
 }
 
 
-def noise_layer(x, enabled=True):
-    """Damage a batch of watermarked images with one randomly chosen edit."""
+# ---- HiDDeN's "Combined" noise layer (paper, Appendix C), copied as closely as the paper allows ----
+# One of these 11 per mini-batch: Dropout p=0.3/0.7, Cropout p=0.3/0.7, Crop p=0.3/0.7, Gaussian blur
+# sigma=2/4, JPEG-Drop, JPEG-Mask, Identity. p is the share of the watermarked image that is kept.
+# Every layer is differentiable (no straight-through tricks), which is the point of HiDDeN's JPEG stand-ins.
+# Sources: paper Sec. 3 + Fig. 4 + Appendix C; JPEG-Mask's 25/9/9 coefficients from ando-khachatryan/HiDDeN.
+# Our guesses where neither says: sigma is the Gaussian's standard deviation; JPEG-Drop's drop chances (below).
+
+def _square(h, w, p):
+    """A random square-shaped box (same aspect as the image) covering a share p of the image."""
+    r = math.sqrt(p)
+    bh, bw = max(1, round(h * r)), max(1, round(w * r))
+    t, l = random.randint(0, h - bh), random.randint(0, w - bw)
+    return t, t + bh, l, l + bw
+
+
+def hidden_dropout(y, cover, p):
+    """Keep each pixel of the watermarked image with chance p, else use the cover's pixel."""
+    keep = (torch.rand(y.shape[0], 1, *y.shape[-2:], device=y.device) < p).to(y.dtype)
+    return y * keep + cover * (1 - keep)
+
+
+def hidden_cropout(y, cover, p):
+    """Keep a random box (share p) of the watermarked image; the rest comes from the cover."""
+    t, b, l, r = _square(*y.shape[-2:], p)
+    keep = torch.zeros_like(y[:1, :1]); keep[..., t:b, l:r] = 1
+    return y * keep + cover * (1 - keep)
+
+
+def hidden_crop(y, p):
+    """Cut out a random box (share p of the area); the decoder sees only that smaller image."""
+    t, b, l, r = _square(*y.shape[-2:], p)
+    return y[..., t:b, l:r]
+
+
+_DCT = torch.tensor([[(math.sqrt(1 / 8) if k == 0 else math.sqrt(2 / 8)) * math.cos(math.pi * (2 * n + 1) * k / 16)
+                      for n in range(8)] for k in range(8)])                 # orthonormal 8-point DCT-II
+_ZIGZAG = sorted(((u, v) for u in range(8) for v in range(8)),
+                 key=lambda q: (q[0] + q[1], -q[1] if (q[0] + q[1]) % 2 else q[1]))   # same order as HiDDeN's code
+_RGB2YUV = torch.tensor([[0.299, 0.587, 0.114], [-0.14713, -0.28886, 0.436], [0.615, -0.51499, -0.10001]])
+
+
+def _dct_blocks(y, keep):
+    """YUV, 8x8 block DCT, multiply the coefficients by keep (B or 1, 3, 8, 8), inverse DCT, back to RGB."""
+    B, C, H, W = y.shape
+    ph, pw = (-H) % 8, (-W) % 8
+    x = F.pad(y, (0, pw, 0, ph))
+    m = _RGB2YUV.to(y)
+    x = torch.einsum("ij,bjhw->bihw", m, x)
+    h8, w8 = x.shape[-2] // 8, x.shape[-1] // 8
+    blocks = x.view(B, 3, h8, 8, w8, 8).permute(0, 1, 2, 4, 3, 5)         # B, 3, h8, w8, 8, 8
+    D = _DCT.to(y)
+    coef = D @ blocks @ D.T
+    coef = coef * keep.view(keep.shape[0], 3, 1, 1, 8, 8)
+    blocks = D.T @ coef @ D
+    x = blocks.permute(0, 1, 2, 4, 3, 5).reshape(B, 3, h8 * 8, w8 * 8)
+    x = torch.einsum("ij,bjhw->bihw", torch.linalg.inv(m), x)
+    return x[..., :H, :W]
+
+
+def jpeg_mask_keep(counts=(25, 9, 9)):
+    """JPEG-Mask: keep the first 25 (Y) / 9 (U, V) coefficients in zigzag order, zero the rest."""
+    keep = torch.zeros(1, 3, 8, 8)
+    for c, n in enumerate(counts):
+        for u, v in _ZIGZAG[:n]:
+            keep[0, c, u, v] = 1
+    return keep
+
+
+def hidden_jpeg_mask(y):
+    return _dct_blocks(y, jpeg_mask_keep().to(y.device))
+
+
+def hidden_jpeg_drop(y):
+    """JPEG-Drop: drop whole coefficient channels at random, higher frequencies more often (paper Fig. 4).
+    Neither the paper nor the reference code gives the chances; ours grow linearly with frequency u + v:
+    Y drops with chance (u + v) / 14 (DC never, the highest always), U and V twice as often (capped at 1),
+    mirroring JPEG-Mask keeping more of Y than of U and V. Drawn per image."""
+    f = torch.tensor([[u + v for v in range(8)] for u in range(8)], dtype=y.dtype, device=y.device)
+    drop = torch.stack([f / 14, (2 * f / 14).clamp(max=1), (2 * f / 14).clamp(max=1)])     # 3, 8, 8
+    keep = (torch.rand(y.shape[0], 3, 8, 8, device=y.device) >= drop).to(y.dtype)
+    return _dct_blocks(y, keep)
+
+
+HIDDEN_NOISES = {
+    "identity":   lambda y, c: y,
+    "dropout0.3": lambda y, c: hidden_dropout(y, c, 0.3),
+    "dropout0.7": lambda y, c: hidden_dropout(y, c, 0.7),
+    "cropout0.3": lambda y, c: hidden_cropout(y, c, 0.3),
+    "cropout0.7": lambda y, c: hidden_cropout(y, c, 0.7),
+    "crop0.3":    lambda y, c: hidden_crop(y, 0.3),
+    "crop0.7":    lambda y, c: hidden_crop(y, 0.7),
+    "blur2":      lambda y, c: gaussian_blur(y, 2.0),
+    "blur4":      lambda y, c: gaussian_blur(y, 4.0),
+    "jpeg_drop":  lambda y, c: hidden_jpeg_drop(y),
+    "jpeg_mask":  lambda y, c: hidden_jpeg_mask(y),
+}
+
+
+def noise_layer(x, enabled=True, cover=None, kind="ours"):
+    """Damage a batch of watermarked images with one randomly chosen edit.
+    kind "ours": our own edit list (NOISES); "hidden": HiDDeN's Combined list (needs the cover images)."""
     if not enabled:
         return x
+    if kind == "hidden":
+        return HIDDEN_NOISES[random.choice(list(HIDDEN_NOISES))](x, cover)
     return NOISES[random.choice(list(NOISES))](x)

@@ -57,10 +57,10 @@ VAL_EDITS = {
 }
 # Settings that define the model or the data order; they must match when resuming.
 FIXED_ON_RESUME = ["ch", "dec_ch", "dec_full_res", "bound", "flat_free", "msg_loss", "lr_schedule", "bits", "crop", "batch", "seed", "steps", "no_noise", "adv_weight",
-                   "enc_out", "pix_range", "msg_in", "dec_last", "pad", "shift"]
+                   "enc_out", "pix_range", "msg_in", "dec_last", "pad", "shift", "noise_set"]
 # What a setting was before it existed, for checkpoints saved by older code.
 OLD_DEFAULTS = {"adv_weight": 0.0, "enc_out": "residual", "pix_range": "01", "msg_in": "pm1", "dec_last": "conv",
-                "pad": "zeros", "shift": 0}
+                "pad": "zeros", "shift": 0, "noise_set": "ours"}
 
 
 def device():
@@ -175,6 +175,18 @@ def parse_args(argv=None):
                          "border can't carry bits; 0 = off")
     ap.add_argument("--stop-on-border", type=int, default=3,
                     help="stop training when the border-shortcut flag shows at this many checks in a row; 0 = never")
+    ap.add_argument("--target-acc", type=float, default=0.0,
+                    help="stop early once bit accuracy is at least this under every edit in --target-edits, "
+                         "at --target-checks validations in a row; 0 = off")
+    ap.add_argument("--target-edits", default="none",
+                    help="comma-separated validation edits the target applies to (e.g. none, or all)")
+    ap.add_argument("--noise-set", choices=["ours", "hidden"], default="ours",
+                    help="training edits: ours (real JPEG, resize, rotate...) or hidden (HiDDeN's Combined list: "
+                         "dropout, cropout, crop, blur, JPEG-Drop, JPEG-Mask, identity)")
+    ap.add_argument("--target", default="",
+                    help="per-edit targets, e.g. none:0.90,jpeg50:0.65 (stop early once every listed edit reaches "
+                         "its own value at --target-checks validations in a row); overrides --target-acc/--target-edits")
+    ap.add_argument("--target-checks", type=int, default=2, help="validations in a row the target must hold")
     ap.add_argument("--recipe", choices=["ours", "hidden"], default="ours",
                     help="hidden: start from HiDDeN's settings (any flag given explicitly still wins)")
     # HiDDeN's settings (paper + the MIT PyTorch reimplementation ando-khachatryan/HiDDeN):
@@ -227,6 +239,15 @@ def main(argv=None):
     gate_step = 0 if args.img_gate <= 0 else None       # step when phase 2 started (None: still in phase 1)
     train_acc = 0.5                                      # running average of the training bit accuracy
     border_run = 0                                       # validation checks in a row with the border flag
+    target_run = 0                                       # validation checks in a row at --target-acc
+    if args.target:                                       # {edit: minimum accuracy}
+        targets = {e: float(v) for e, v in (item.split(":") for item in args.target.split(","))}
+    elif args.target_acc > 0:
+        edits = list(VAL_EDITS) if args.target_edits == "all" else args.target_edits.split(",")
+        targets = {e: args.target_acc for e in edits}
+    else:
+        targets = {}
+    assert all(e in VAL_EDITS for e in targets), f"target: unknown edit in {list(targets)} (known: {list(VAL_EDITS)})"
     resuming = last_path.exists() and not args.fresh
     if resuming:
         ck = torch.load(last_path, map_location=dev, weights_only=False)
@@ -254,6 +275,7 @@ def main(argv=None):
                   f"{version['hash']}); results after this point come from the new code.", flush=True)
         gate_step, train_acc = ck.get("gate_step", gate_step), ck.get("train_acc", train_acc)
         border_run = ck.get("border_run", 0)
+        target_run = ck.get("target_run", 0)
         print(f"resuming '{args.name}' at step {step:,} (epoch {epoch}, batch {batch_in_epoch}); "
               f"best so far: {best['score']:.3f} at step {best['step']}")
 
@@ -278,7 +300,7 @@ def main(argv=None):
                      "disc": disc.state_dict() if disc else None, "opt_d": opt_d.state_dict() if disc else None,
                      "scaler_d": scaler_d.state_dict() if disc else None,
                      "step": step, "epoch": epoch, "batch_in_epoch": batch_in_epoch, "best": best,
-                     "gate_step": gate_step, "train_acc": train_acc, "border_run": border_run,
+                     "gate_step": gate_step, "train_acc": train_acc, "border_run": border_run, "target_run": target_run,
                      "elapsed": elapsed + time.time() - t0, "code": version, "args": vars(args) | {"ckpt_dir": str(args.ckpt_dir),
                                                                                     "images": str(args.images)}},
                     last_path)
@@ -295,7 +317,7 @@ def main(argv=None):
             noisy = phase2 and not args.no_noise and step - gate_step >= args.warmup
             with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                 y = enc(x, bits)
-                scores = dec(random_trim(noise_layer(y, enabled=noisy), args.shift))
+                scores = dec(random_trim(noise_layer(y, enabled=noisy, cover=x, kind=args.noise_set), args.shift))
                 msg_loss = message_loss(scores, bits, args.msg_loss)
                 img_loss = F.mse_loss(y.float(), x)
             if phase2:
@@ -343,6 +365,8 @@ def main(argv=None):
                 for line in flags:
                     print("  WARNING: " + line, flush=True)
                 border_run = border_run + 1 if any(f.startswith("border shortcut") for f in flags) else 0
+                if targets:
+                    target_run = target_run + 1 if all(acc[e] >= v for e, v in targets.items()) else 0
                 weights = {"encoder": enc.state_dict(), "decoder": dec.state_dict(), "step": step, "code": version,
                            "val_psnr": p, "val_acc": acc,
                            "args": vars(args) | {"ckpt_dir": str(args.ckpt_dir), "images": str(args.images)}}
@@ -353,8 +377,14 @@ def main(argv=None):
                     save_atomic(weights, args.ckpt_dir / f"{args.name}_best.pt")
                     print(f"  new best: {score:.3f} average bit accuracy at {p:.1f} dB", flush=True)
             stop = args.stop_on_border > 0 and border_run >= args.stop_on_border
-            if step % args.ckpt_every == 0 or step == args.steps or stop:
+            reached = bool(targets) and target_run >= args.target_checks
+            if step % args.ckpt_every == 0 or step == args.steps or stop or reached:
                 checkpoint()
+            if reached:
+                print(f"TARGET REACHED: {', '.join(f'{e} >= {v:.0%}' for e, v in targets.items())} at {target_run} checks in a row "
+                      f"(step {step:,}). Resume point: {last_path}", flush=True)
+                log_file.close()
+                return
             if stop:
                 print(f"STOPPED: border shortcut flagged at {border_run} checks in a row (step {step:,}). "
                       f"The decoder reads the bits from the image border; more steps won't fix that.", flush=True)
